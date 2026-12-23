@@ -1,0 +1,25 @@
+# Build outputs
+build/
+dist/
+logs/
+
+# Local audit material (IPA extraction, upstream sources, symbols) — never publish
+audit/
+
+# Unrelated local experiments / other work stream (never publish)
+FloatingMenuLatency/
+LiveContainer-reference/
+ShowMyTouches-*/
+SideHomeBar/
+LCFloatingMenu_Response_ARM64.zip
+ShowMyTouches-*.zip
+*.pcm
+
+# macOS
+.DS_Store
+
+showmytouches/
+
+# fork: 构建产物永不入库（Guard 会拦）
+*.dylib
+*.ipa
