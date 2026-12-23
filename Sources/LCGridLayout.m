@@ -29,6 +29,7 @@ static NSString *const LGTitleFont = @"LCGridLayout.titleFont";
 static CFTimeInterval LGStartTime;
 // Mode is shared by rebuilt overlays, but never restored across process launches.
 static BOOL LGSessionNativeMode = NO;
+static NSString *LGTitle(void);
 
 static CGFloat LGClampedIconScale(CGFloat scale) {
     return isfinite(scale) && scale > 0 ? MIN(1.25, MAX(0.75, scale)) : 1.0;
@@ -1319,6 +1320,12 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic, strong) UITapGestureRecognizer *inlineTitleTap;
 @property(nonatomic, strong) UILongPressGestureRecognizer *inlineTitlePress;
 @property(nonatomic, weak) UILabel *lgHostTitleLabel;
+// The view that actually receives the touch at the label's center. On iOS 26 the
+// inline title is wrapped in a glass capsule, so hit-testing can return that
+// wrapper instead of the label; the gestures must sit on whichever view wins.
+@property(nonatomic, weak) UIView *lgHostTitleTarget;
+@property(nonatomic) BOOL lgHostTitleTargetWasInteractive;
+@property(nonatomic) CFTimeInterval lastTitleDiag;
 @property(nonatomic, strong) UITapGestureRecognizer *lgHostTitleTap;
 @property(nonatomic, strong) UILongPressGestureRecognizer *lgHostTitlePress;
 @property(nonatomic) BOOL lgHostTitleWasInteractive;
@@ -1414,6 +1421,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) CFTimeInterval lastTabCheck;
 @property(nonatomic) BOOL loggedLayout;
 @property(nonatomic) BOOL onAppsTab;
+// When the Apps tab stops being selected: the panel stays up for a moment while
+// SwiftUI cross-fades to the new tab, so the host's native list is never exposed
+// underneath the transition (it used to flash for ~0.3s). 0 = not leaving.
+@property(nonatomic) CFTimeInterval leftAppsAt;
 @property(nonatomic, weak) UITabBar *cachedTabBar;
 - (CGFloat)lgNavButtonBottomInBar:(UIView *)bar;
 - (void)lgRefreshRunningBadges;
@@ -1895,14 +1906,40 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
                 continue;
             }
             if (label.font.pointSize >= 30 && label.font.pointSize <= 40 &&
-                label.text.length > 0 && !label.hidden && label.alpha > 0.05) return label;
+                label.text.length > 0 && !label.hidden && label.alpha > 0.05 && label.window) {
+                // A collapsed large title stays in the hierarchy after it scrolls
+                // away (often with alpha 1). Only accept it while it is really on
+                // screen, otherwise it shadows the inline title that replaced it
+                // and the tap entry point dies as soon as the list scrolls.
+                CGRect r = [label convertRect:label.bounds toView:label.window];
+                if (!CGRectIsEmpty(r) && CGRectIntersectsRect(r, label.window.bounds) &&
+                    CGRectGetMidY(r) < label.window.bounds.size.height * 0.5) return label;
+            }
         }
         for (UIView *sub in view.subviews) if (sub != self.view) [queue addObject:sub];
     }
     return nil;
 }
 
-// Collapsed inline title in the navigation bar ("App", 14–28pt). The native list
+// The host's own "App" title text. Never compare against a single literal:
+// zh-Hans is "App", en "My Apps", the tab item "Apps".
+- (BOOL)lgTitleTextMatches:(NSString *)text {
+    if (text.length == 0) return NO;
+    NSString *t = [[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    if (t.length == 0) return NO;
+    NSMutableArray<NSString *> *cands = [NSMutableArray new];
+    if (self.titleLabel.text.length) [cands addObject:self.titleLabel.text.lowercaseString];
+    NSString *apps = [self lgAppsTabTitle];
+    if (apps.length) [cands addObject:apps.lowercaseString];
+    NSString *title = LGTitle();
+    if (title.length) [cands addObject:title.lowercaseString];
+    [cands addObject:@"app"];
+    [cands addObject:@"apps"];
+    for (NSString *cand in cands) if ([cand isEqualToString:t]) return YES;
+    return NO;
+}
+
+// Collapsed inline title in the navigation bar ("App", 12–30pt). The native list
 // always keeps it on screen once the large title scrolls away, so the title
 // gestures stay reachable there too. iOS 26 can render the floating capsule
 // outside UINavigationBar's subtree, so fall back to a top-of-window probe.
@@ -1918,34 +1955,60 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
         BOOL fromWindow = (root == self.view.window);
         NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
         NSUInteger visited = 0;
-        while (queue.count > 0 && visited < 400) {
+        while (queue.count > 0 && visited < 600) {
             UIView *view = queue.firstObject;
             [queue removeObjectAtIndex:0];
             visited++;
             if (view != root && [view isDescendantOfView:self.view]) continue;
             if ([view isKindOfClass:UILabel.class]) {
                 UILabel *label = (UILabel *)view;
-                if (label.window && !label.hidden && label.alpha > 0.05 &&
-                    label.font.pointSize >= 14 && label.font.pointSize <= 28 &&
-                    label.text.length > 0 && [label.text isEqualToString:self.titleLabel.text]) {
+                if (label.window && !label.hidden && label.alpha > 0.05 && label.text.length > 0 &&
+                    label.font.pointSize >= 12 && label.font.pointSize <= 30 &&
+                    [self lgTitleTextMatches:label.text]) {
                     if (!fromWindow || CGRectGetMinY([label convertRect:label.bounds toView:label.window]) < 140) return label;
                 }
             }
-            if (view.subviews.count > 0 && visited < 400) [queue addObjectsFromArray:view.subviews];
+            if (view.subviews.count > 0 && visited < 600) [queue addObjectsFromArray:view.subviews];
         }
     }
     return nil;
 }
+
+// The view that actually receives a touch at the label's center. iOS 26 wraps the
+// inline title in a glass capsule and hit-testing can return that wrapper instead
+// of the label; a gesture on the label then never fires. Only a compact wrapper
+// (a title capsule, not the whole bar) is accepted, so the bar never becomes one
+// big switch button.
+- (UIView *)lgTitleTargetForLabel:(UILabel *)label {
+    if (!label || !label.window) return nil;
+    CGRect rect = [label convertRect:label.bounds toView:label.window];
+    if (CGRectIsEmpty(rect) || !CGRectIntersectsRect(rect, label.window.bounds)) return nil;
+    UIView *hit = [label.window hitTest:CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)) withEvent:nil];
+    if (!hit) return nil;
+    if (hit == label || [hit isDescendantOfView:label]) return label;
+    for (UIView *v = label; v; v = v.superview) {
+        if (v == hit) {
+            CGRect hr = [hit convertRect:hit.bounds toView:hit.window];
+            if (CGRectGetHeight(hr) <= 90 && CGRectGetWidth(hr) <= 340) return hit;
+            return nil;
+        }
+    }
+    return nil;
+}
+
 - (BOOL)lgTitleLabelOnScreen:(UILabel *)label {
     if (!label || !label.window || label.hidden || label.alpha <= 0.05) return NO;
     // A rebuilt SwiftUI label can keep the old one technically "on screen" while
-    // covering it with a new view. Require our gesture to still be attached and
-    // the label (or a descendant) to win hit-testing at its center.
-    if (![label.gestureRecognizers containsObject:self.lgHostTitleTap]) return NO;
+    // covering it with a new view. Require our gesture to still be attached to a
+    // live target and the label center to hit exactly that target.
+    UIView *target = self.lgHostTitleTarget;
+    if (!target || ![target.gestureRecognizers containsObject:self.lgHostTitleTap]) return NO;
+    if (!target.window) return NO;
     CGRect rect = [label convertRect:label.bounds toView:label.window];
     if (CGRectIsEmpty(rect) || !CGRectIntersectsRect(rect, label.window.bounds)) return NO;
     UIView *hit = [label.window hitTest:CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect)) withEvent:nil];
-    return hit == label || [hit isDescendantOfView:label];
+    if (!hit) return NO;
+    return hit == target || [hit isDescendantOfView:target];
 }
 
 // Native large title frame in our own coordinates. Probed once a second rather than
@@ -2396,7 +2459,10 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
 - (void)lgUpdateTabVisibilityForce:(BOOL)force {
     [self lgCheckHostSettingsClosed];
     CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (!force && now - self.lastTabCheck < 0.15) return;
+    // Faster cadence while a tab leave is in its grace window, so the panel goes
+    // away right when the cross-fade finishes instead of a tick or two later.
+    CFTimeInterval interval = self.leftAppsAt > 0 ? 0.05 : 0.15;
+    if (!force && now - self.lastTabCheck < interval) return;
     self.lastTabCheck = now;
     NSNumber *state = [self lgAppsTabState];
     BOOL onApps = state ? state.boolValue : YES;
@@ -2405,7 +2471,25 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
     // it would paint the grid over that page. Keep the (transparent, hit-test-passing)
     // view itself mounted so switching back does not depend on a probe that may not
     // be able to read the current tab.
-    self.panel.hidden = self.nativeMode || !onApps || self.lgHostSettingsOpen;
+    //
+    // Leaving the Apps tab: the tab bar highlights the new tab immediately, while
+    // SwiftUI needs a cross-fade before the new page covers the container. Hiding
+    // the panel on that first tick exposed the host's native list underneath for
+    // the whole transition (a grey flash + list ghost on the next page). Keep the
+    // grid up for a short beat, then hide it once the new page is fully in place.
+    // leftAppsAt: 0 = on Apps tab, >0 = leave time (grace window), <0 = already hidden.
+    if (onApps) {
+        self.leftAppsAt = 0;
+    } else if (self.leftAppsAt > 0) {
+        if (now - self.leftAppsAt >= 0.3) self.leftAppsAt = -1;
+    } else if (self.leftAppsAt == 0) {
+        self.leftAppsAt = now;
+    }
+    BOOL leaving = self.leftAppsAt > 0;
+    // The settings page is pushed on top of the host page: the grid stays visible
+    // underneath instead of being hidden, so popping the page reveals the grid
+    // directly instead of the host's native list flashing through.
+    self.panel.hidden = self.nativeMode || !(onApps || leaving || self.lgHostSettingsOpen);
     if (!onApps) [self finishSpaceDragCancelled:YES];
     [self lgSuppressHostInlineTitle:onApps && !self.nativeMode && !self.lgHostSettingsOpen];
     if (onApps && self.nativeMode && !self.lgHostSettingsOpen) [self lgAttachHostTitleGestures:YES];
@@ -2448,34 +2532,82 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
     if (scrollView == self.spacesPager) self.spaceTransitioning = NO;
 }
 
-// The host's "App" large title is the entry point in native mode. Gestures are
-// attached to the host's own label and fully restored when the grid is up or
-// another tab is selected. Nothing else of the host navigation bar is changed.
+// The host's "App" title is the entry point in native mode. The host alternates
+// between a large title (list at top) and a collapsed inline title (list scrolled
+// down); both must carry the same gestures. Handing the gestures over when one
+// scrolls away has to happen on the next probe, otherwise tapping the title stops
+// working for the rest of that scroll. Nothing else of the host bar is changed.
 - (void)lgAttachHostTitleGestures:(BOOL)attach {
     if (!attach) {
         [self lgDetachHostTitleGestures];
         return;
     }
-    UILabel *label = self.lgHostTitleLabel;
-    if ([self lgTitleLabelOnScreen:label]) return;   // still attached and visible
+    if ([self lgTitleLabelOnScreen:self.lgHostTitleLabel]) return;   // still attached and visible
     UILabel *found = [self lgNativeLargeTitle];
-    if (![self lgTitleLabelOnScreen:found]) found = [self lgNativeInlineTitle];
-    if (!found) return;
+    if (!found) found = [self lgNativeInlineTitle];
+    if (!found) {
+        [self lgLogTitleDiag];
+        return;
+    }
+    UIView *target = [self lgTitleTargetForLabel:found];
+    if (!target) {
+        [self lgLogTitleDiag];
+        return;
+    }
+    if (found == self.lgHostTitleLabel && target == self.lgHostTitleTarget &&
+        [target.gestureRecognizers containsObject:self.lgHostTitleTap]) return;
     [self lgDetachHostTitleGestures];
     self.lgHostTitleLabel = found;
+    self.lgHostTitleTarget = target;
     self.lgHostTitleWasInteractive = found.userInteractionEnabled;
+    self.lgHostTitleTargetWasInteractive = target.userInteractionEnabled;
     self.lgHostTitleOldTraits = found.accessibilityTraits;
     self.lgHostTitleOldHint = found.accessibilityHint;
     found.userInteractionEnabled = YES;
+    target.userInteractionEnabled = YES;
     found.accessibilityTraits = self.lgHostTitleOldTraits | UIAccessibilityTraitButton;
     found.accessibilityHint = @"点按切回宫格布局，长按打开网格设置";
     self.lgHostTitleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(lgHostTitleTapped:)];
     self.lgHostTitleTap.delegate = self;
-    [found addGestureRecognizer:self.lgHostTitleTap];
+    [target addGestureRecognizer:self.lgHostTitleTap];
     self.lgHostTitlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
     self.lgHostTitlePress.minimumPressDuration = 0.45;
     self.lgHostTitlePress.delegate = self;
-    [found addGestureRecognizer:self.lgHostTitlePress];
+    [target addGestureRecognizer:self.lgHostTitlePress];
+    self.lastTitleDiag = 0;
+}
+
+// Throttled diagnostic for the "tap does nothing after scrolling" case: while
+// native mode is up but no title label could be attached, record the labels that
+// sit in the top strip (text, font size, alpha, y, class) so the exported log
+// explains which view iOS is showing there.
+- (void)lgLogTitleDiag {
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - self.lastTitleDiag < 3.0) return;
+    self.lastTitleDiag = now;
+    UIWindow *window = self.view.window;
+    NSMutableString *out = [NSMutableString new];
+    if (window && out.length < 400) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+        NSUInteger visited = 0;
+        while (stack.count && visited < 900 && out.length < 400) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            visited++;
+            if ([v isKindOfClass:UILabel.class] && ![v isDescendantOfView:self.view]) {
+                UILabel *l = (UILabel *)v;
+                if (l.text.length && l.window && !l.hidden && l.alpha > 0.05) {
+                    CGRect r = [l convertRect:l.bounds toView:l.window];
+                    if (CGRectGetMinY(r) < 160 && CGRectGetWidth(r) < 260) {
+                        [out appendFormat:@"[%@ %.0fpt a=%.2f y=%.0f %@]", l.text,
+                            l.font.pointSize, l.alpha, CGRectGetMinY(r), NSStringFromClass(l.class)];
+                    }
+                }
+            }
+            if (v.subviews.count) [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    LGLog([NSString stringWithFormat:@"Title probe: no tappable label (native=%d) %@", self.nativeMode, out]);
 }
 // Tap and long press are allowed to recognize simultaneously so a single tap
 // switches immediately instead of waiting for the 0.45s long-press timeout.
@@ -2485,15 +2617,20 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
     [self toggleMode];
 }
 - (void)lgDetachHostTitleGestures {
+    UIView *target = self.lgHostTitleTarget;
+    if (target) {
+        if (self.lgHostTitleTap) [target removeGestureRecognizer:self.lgHostTitleTap];
+        if (self.lgHostTitlePress) [target removeGestureRecognizer:self.lgHostTitlePress];
+        target.userInteractionEnabled = self.lgHostTitleTargetWasInteractive;
+    }
     UILabel *label = self.lgHostTitleLabel;
     if (label) {
-        if (self.lgHostTitleTap) [label removeGestureRecognizer:self.lgHostTitleTap];
-        if (self.lgHostTitlePress) [label removeGestureRecognizer:self.lgHostTitlePress];
         label.userInteractionEnabled = self.lgHostTitleWasInteractive;
         label.accessibilityTraits = self.lgHostTitleOldTraits;
         label.accessibilityHint = self.lgHostTitleOldHint;
     }
     self.lgHostTitleLabel = nil;
+    self.lgHostTitleTarget = nil;
     self.lgHostTitleTap = nil;
     self.lgHostTitlePress = nil;
     self.lgHostTitleOldHint = nil;
@@ -3680,11 +3817,12 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
 }
 - (void)lgOpenOfficialSettingsForEntry:(LGEntry *)entry {
     // Open the host's official LCAppSettingsView straight from the grid: keep
-    // nativeMode untouched, never show or switch to the native list, and only
-    // step the grid overlay aside while the settings page is on top. Any host
-    // list scrolling needed to instantiate the target banner happens behind
-    // the grid, so the user sees a direct push into the settings page and a
-    // direct return to the grid.
+    // nativeMode untouched, never show or switch to the native list, and keep the
+    // grid mounted underneath while the settings page is pushed on top. Hiding
+    // the panel here exposed the host's native list during the pop animation
+    // (a one-frame flash plus the list's ground colour at the screen edges), so
+    // the panel simply stays where it is: the pushed page covers it while open
+    // and popping reveals the grid directly.
     if (self.lgHostSettingsOpen || self.presentedViewController) return;
     self.lgHostSettingsOpen = YES;
     self.lgHostSettingsOpenedAt = CFAbsoluteTimeGetCurrent();
@@ -3699,7 +3837,6 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
         [self showAlertTitle:@"无法打开官方设置" message:@"请稍后重试，或在原生列表中长按该应用 → 设置"];
         return;
     }
-    self.panel.hidden = YES;
 }
 
 // Called by the layout sync loop: once the host pops LCAppSettingsView, put the
