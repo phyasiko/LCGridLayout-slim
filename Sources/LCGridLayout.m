@@ -1683,7 +1683,11 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
 // >28pt right when the mode switch happens). Never includes our own title labels.
 - (NSArray<UILabel *> *)lgHostInlineTitleCandidates {
     UINavigationBar *bar = self.navigationController.navigationBar;
-    NSArray<UIView *> *roots = (bar && !bar.hidden) ? @[bar, self.view.window] : @[self.view.window];
+    // Never put a possibly-nil window in an @[] literal: that throws
+    // "attempt to insert nil object". Cold start mounts the grid before the host
+    // page has a window.
+    UIWindow *window = self.view.window;
+    NSArray<UIView *> *roots = (window && bar && !bar.hidden) ? @[bar, window] : (window ? @[window] : @[]);
     NSMutableArray<UILabel *> *found = [NSMutableArray new];
     for (UIView *root in roots) {
         if (!root) continue;
@@ -1904,7 +1908,11 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
 // outside UINavigationBar's subtree, so fall back to a top-of-window probe.
 - (UILabel *)lgNativeInlineTitle {
     UINavigationBar *bar = self.navigationController.navigationBar;
-    NSArray<UIView *> *roots = (bar && !bar.hidden) ? @[bar, self.view.window] : @[self.view.window];
+    // Never put a possibly-nil window in an @[] literal: that throws
+    // "attempt to insert nil object". Cold start mounts the grid before the host
+    // page has a window.
+    UIWindow *window = self.view.window;
+    NSArray<UIView *> *roots = (window && bar && !bar.hidden) ? @[bar, window] : (window ? @[window] : @[]);
     for (UIView *root in roots) {
         if (!root) continue;
         BOOL fromWindow = (root == self.view.window);
