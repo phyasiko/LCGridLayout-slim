@@ -4115,6 +4115,14 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
     dispatch_source_set_event_handler(source, ^{
         LGGridController *grid = weakSelf;
         if (!grid) return;
+        // LiveContainer writes LCAppInfo.plist with installationDate as its very
+        // last step; that event is the "finished" signal. Refreshing right there
+        // instead of sitting out the whole settle window removes the noticeable
+        // pause after the progress bar completes.
+        if (LGAppBundleFinishedInstalling(path)) {
+            [grid lgFinishAppBundleWatchAtPath:path];
+            return;
+        }
         [grid lgScheduleBundleSettleAtPath:path];
     });
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
@@ -4127,6 +4135,11 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
 // looks finished. A safety deadline keeps a permanently broken bundle from
 // sitting unwatched forever (it refreshes once and stops).
 - (void)lgScheduleBundleSettleAtPath:(NSString *)path {
+    // Already done (finished before the watch attached): no reason to wait.
+    if (LGAppBundleFinishedInstalling(path)) {
+        [self lgFinishAppBundleWatchAtPath:path];
+        return;
+    }
     NSUInteger token = [self.lgAppBundleTokens[path] unsignedIntegerValue] + 1;
     self.lgAppBundleTokens[path] = @(token);
     __weak typeof(self) weakSelf = self;
