@@ -19,7 +19,7 @@ def extract(start):
         end += 1
     return source[begin:end]
 
-cache = source[source.index('#pragma mark - Final rendered icon cache'):source.index('// LiveContainer 3.8.x can show its own search field')]
+cache = source[source.index('#pragma mark - Final rendered icon cache'):source.index('#pragma mark - Settings sheet')]
 entry = source[source.index('@interface LGEntry'):source.index('static NSString *LGCustomizationKey')]
 pipeline = '\n'.join(extract(name) for name in [
     '- (NSString *)iconKeyForEntry:', '- (void)configureIconForEntry:',

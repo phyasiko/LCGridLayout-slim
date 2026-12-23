@@ -5,6 +5,16 @@ AGPL-3.0 第 5(a) 条要求衍生作品标注修改并给出日期。以下是�
 
 同步上游时不要删除本文件，也不要删掉 `.github/upstream-state.json`。
 
+## 0.0.6 本地精简（基于 0.0.6 源码）
+
+用户要求移除搜索框、底部「共 N 个 App」计数和「App」大标题，并顺带清理架构。
+
+- 删除 `UISearchBar` 及其 delegate、`setSearchRevealed:animated:`、下拉展开/收起逻辑、`filter` 的名称过滤与搜索伪空间（`search` 页）、宿主搜索镜像（`nativeSearchObserver`/`mirrorNativeSearchText:`）。
+- 删除底部计数按钮 `footer`、`LGFooterHeight`/`LGNextTapCount`、三击解锁（`footerTapped:`/`requestHiddenUnlock`/`setHiddenUnlocked:`/`LGSessionHiddenUnlocked`）与 `LocalAuthentication`；隐藏应用不再从网格解锁，需要时切回原生列表。`filter` 仅重建空间。
+- 删除 `titleLabel` 与宿主大标题测量/持久化（`LGTitleX`/`LGTitleFont`、`lgNativeLargeTitle`/`lgNativeTitleFrame`/`lgNavLabelDump`/`cachedNativeTitle*`）；`lgLayoutContentWithWidth:` 只计算网格框与页码条，网格顶部留白收紧（`top + 6`，底部留 12）。
+- 删除只为宿主搜索服务的 `LGIsSearchField`/`LGCollectSearchBars`/`LGCollectSearchFields`/`LGIsControlLike`、`lgSuppressNativeSearch:`、`lgEnsureNavGuard`/`lgAdoptHostDoubleTaps:`/`navTapGuard`、`lgCollapseHostSearchIfNeeded`、`lgTopNativeSearchFrame`、`hadNativeTopSearch`；保留 `lgFreezeHostContent:` 防止底层列表响应。
+- 测试与脚本：`test_regressions.py` 不再提取 `LGFooterHeight`/`LGNextTapCount`；`test_icon_cache.py` 锚点改为下一个 `#pragma mark`；`build.sh` 去掉 `LocalAuthentication` 链接；文档同步精简。
+
 ## 0.0.6 — 启动最终图标缓存（2026-11-29）
 
 用户反馈的是 LC 网格内应用图标重开时闪动、黑边变白边。0.0.5 源码先取原始 PNG，随后以 hasBorder:NO 生成主题图并直接替换；该路径与反馈吻合，但具体边缘像素来源尚无真机证据。0.0.6 保留既有功能。构建和自动测试已通过，真机验收以实际观察记录为准。

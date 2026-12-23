@@ -26,7 +26,6 @@ main() {
     -Wno-unused-parameter -Wno-deprecated-declarations \
     -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
     -framework PhotosUI \
-    -framework LocalAuthentication \
     -framework CoreHaptics -framework ImageIO \
     -install_name @rpath/${NAME}.dylib \
     -Wl,-undefined,error Sources/LCGridLayout.m -o "$OUTPUT"

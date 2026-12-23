@@ -28,7 +28,7 @@ def function(name):
 
 entry = source[source.index("@interface LGEntry"):source.index("static NSString *LGCustomizationKey")]
 helpers = "\n".join(function(name) for name in (
-    "LGClampedIconScale", "LGIconSide", "LGFooterHeight", "LGNextTapCount",
+    "LGClampedIconScale", "LGIconSide",
     "LGPreferredAppearance", "LGCustomizationKey", "LGCustomization", "LGSaveCustomization", "LGCustomIconURL",
     "LGGet", "LGValidCustomName", "LGNativeCustomizationKey", "LGNativeCustomization",
 ))
@@ -114,15 +114,6 @@ int main(int argc, char **argv) { @autoreleasepool {
             }
         }
     }
-    assert(LGFooterHeight(20) >= 44 && LGFooterHeight(55) >= 67);
-    NSUInteger count = LGNextTapCount(0, 0, 10);
-    count = LGNextTapCount(count, 10, 10.5);
-    count = LGNextTapCount(count, 10.5, 11);
-    assert(count == 3); // deliberate/slower triple taps still unlock
-    assert(LGNextTapCount(2, 10, 10.66) == 1); // stale tap sequence
-    assert(LGNextTapCount(2, 10, 9) == 1); // clock discontinuity
-    assert(LGNextTapCount(0, 10, 10.1) == 1); // reset after cancellation/mode change
-    assert(LGNextTapCount(2, 10, 10.04) == 3); // rapid taps
     assert(LGPreferredAppearance() == 0);
     for (NSInteger style = -1; style <= 3; style++) {
         [NSUserDefaults.standardUserDefaults setObject:@(style) forKey:LGAppearance];

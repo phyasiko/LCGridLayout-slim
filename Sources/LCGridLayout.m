@@ -2,7 +2,6 @@
 // Development source. A successful build is NOT a substitute for device validation.
 #import <UIKit/UIKit.h>
 #import <PhotosUI/PhotosUI.h>
-#import <LocalAuthentication/LocalAuthentication.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <ImageIO/ImageIO.h>
@@ -21,15 +20,12 @@ static NSString *const LGOrder = @"LCGridLayout.order";
 static NSString *const LGSpaces = @"LCGridLayout.spaces";
 static NSString *const LGHomeSpace = @"home";
 static NSString *LGSessionSpaceID;
-static NSString *const LGTitleX = @"LCGridLayout.titleX";
-static NSString *const LGTitleFont = @"LCGridLayout.titleFont";
 static NSString *const LGIconScale = @"LCGridLayout.iconScale";
 static NSString *const LGAppearance = @"LCGridLayout.appearance";
 static NSString *const LGCustomizations = @"LCGridLayout.customizations";
 static CFTimeInterval LGStartTime;
 // Mode is shared by rebuilt overlays, but never restored across process launches.
 static BOOL LGSessionNativeMode = NO;
-static BOOL LGSessionHiddenUnlocked = NO;
 
 static CGFloat LGClampedIconScale(CGFloat scale) {
     return isfinite(scale) && scale > 0 ? MIN(1.25, MAX(0.75, scale)) : 1.0;
@@ -37,10 +33,6 @@ static CGFloat LGClampedIconScale(CGFloat scale) {
 static CGFloat LGIconSide(CGFloat cellWidth, BOOL pad, CGFloat scale) {
     // Home-screen proportions, with a slightly larger phone default than the old 60pt cap.
     return floor(MIN(MAX(0, cellWidth - 8), (pad ? 76 : 64) * LGClampedIconScale(scale)));
-}
-static CGFloat LGFooterHeight(CGFloat lineHeight) { return MAX(44, ceil(lineHeight + 12)); }
-static NSUInteger LGNextTapCount(NSUInteger count, CFTimeInterval previous, CFTimeInterval now) {
-    return count > 0 && now >= previous && now - previous <= 0.65 ? count + 1 : 1;
 }
 static UIUserInterfaceStyle LGPreferredAppearance(void) {
     NSInteger style = [NSUserDefaults.standardUserDefaults integerForKey:LGAppearance];
@@ -802,42 +794,6 @@ static void LGTrimRenderedIcons(NSURL *directory, NSUInteger maxFiles, unsigned 
 }
 @end
 
-// LiveContainer 3.8.x can show its own search field in the navigation area.
-// Walking the window (skipping our overlay) lets us avoid stacking a second one.
-static BOOL LGIsSearchField(UIView *view) {
-    if ([view isKindOfClass:UISearchBar.class]) return YES;
-    NSString *name = NSStringFromClass(view.class);
-    return [name containsString:@"SearchField"] || [name containsString:@"SearchBar"];
-}
-// Same walk, but collecting the views themselves so they can be hidden and later
-// restored. Deliberately ignores hidden/alpha: an already suppressed bar would
-// otherwise never be found again.
-static void LGCollectSearchBars(UIView *view, UIView *skip, NSMutableArray<UIView *> *result) {
-    if (!view || view == skip) return;
-    if (LGIsSearchField(view) && view.window) {
-        [result addObject:view];
-        return;
-    }
-    for (UIView *sub in view.subviews) LGCollectSearchBars(sub, skip, result);
-}
-// Anything that already handles taps itself. Used to keep our guard gestures off
-// the host's buttons and rows.
-static BOOL LGIsControlLike(UIView *view) {
-    for (UIView *v = view; v; v = v.superview) {
-        if ([v isKindOfClass:UIControl.class]) return YES;
-        if ([v isKindOfClass:UITableViewCell.class] || [v isKindOfClass:UICollectionViewCell.class]) return YES;
-    }
-    return NO;
-}
-static void LGCollectSearchFields(UIView *view, UIView *skip, NSMutableArray<NSValue *> *result) {
-    if (!view || view == skip || view.hidden || view.alpha < 0.01) return;
-    if (LGIsSearchField(view) && view.window) {
-        [result addObject:[NSValue valueWithCGRect:[view convertRect:view.bounds toView:nil]]];
-        return;
-    }
-    for (UIView *sub in view.subviews) LGCollectSearchFields(sub, skip, result);
-}
-
 @interface LGPassView : UIView
 @end
 @implementation LGPassView
@@ -1124,11 +1080,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (UIView *)settingCardWithTitle:(UIView *)title control:(UIControl *)control;
 @end
 
-@interface LGGridController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UISearchBarDelegate, PHPickerViewControllerDelegate, UIGestureRecognizerDelegate>
+@interface LGGridController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, PHPickerViewControllerDelegate, UIGestureRecognizerDelegate>
 @property(nonatomic, strong) UIView *panel;
 @property(nonatomic, strong) UIImageView *backgroundView;
 @property(nonatomic, strong) UIView *dimView;
-@property(nonatomic, strong) UICollectionView *collection; // current space (or global search)
+@property(nonatomic, strong) UICollectionView *collection; // current space
 @property(nonatomic, strong) UIScrollView *spacesPager;
 @property(nonatomic, strong) UIPageControl *spaceControl;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, UICollectionView *> *spaceCollections;
@@ -1151,72 +1107,38 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) BOOL spaceTransitioning;
 @property(nonatomic) CFTimeInterval lastDragTick;
 @property(nonatomic, strong) id inactiveObserver;
-@property(nonatomic, strong) UISearchBar *search;
-// The host draws "App" as a large title inside its navigation bar, which sits above
-// our overlay. In grid mode that bar is covered, so the title is reproduced here with
-// the same font and inset to keep the page visually identical.
-@property(nonatomic, strong) UILabel *titleLabel;
-// Native hides its search field until the list is pulled down; mirror that instead of
-// parking an always-visible field above the icons.
-@property(nonatomic) BOOL searchRevealed;
-@property(nonatomic) CFTimeInterval searchToggleTime;
 @property(nonatomic) CFTimeInterval lastRunningCheck;
-// Host recognizers we already made wait for the nav guard. Without this the 0.5s
-// rescan re-applied requireGestureRecognizerToFail: to the same objects and logged
-// once per scan, which is what flooded the device log.
-@property(nonatomic, strong) NSHashTable<UIGestureRecognizer *> *adoptedGestures;
-@property(nonatomic) BOOL loggedNavAdoption;
 // Single floating entry point. Tap toggles grid / native list, long press opens the
 // settings sheet — one control, two gestures, both modes.
 @property(nonatomic, strong) UIButton *switchButton;
 @property(nonatomic, strong) NSArray<LGEntry *> *entries;
-@property(nonatomic, strong) NSArray<LGEntry *> *filtered;
 @property(nonatomic, strong) NSMutableSet<NSString *> *failedIcons;
 @property(nonatomic, copy) NSString *lastIconContext;
 @property(nonatomic) BOOL nativeMode;
 @property(nonatomic) BOOL wasAway;
 @property(nonatomic) CFTimeInterval awaySince;
 @property(nonatomic) NSUInteger lastLoggedCount;
-@property(nonatomic) BOOL hiddenUnlocked;
-@property(nonatomic, strong) LAContext *unlockContext;
-@property(nonatomic) NSUInteger footerTapCount;
-@property(nonatomic) CFTimeInterval lastFooterTap;
 @property(nonatomic) BOOL draggingCell;
 @property(nonatomic) BOOL moved;
 @property(nonatomic) BOOL menuShown;
 @property(nonatomic) NSInteger menuToken;
-@property(nonatomic, strong) UIButton *footer;
 @property(nonatomic, strong) UILongPressGestureRecognizer *longPress;
 @property(nonatomic, strong) NSIndexPath *pressIndexPath;
 @property(nonatomic, strong) LGEntry *pressEntry;
 @property(nonatomic) CGPoint pressStart;
-@property(nonatomic) BOOL hadNativeTopSearch;
 @property(nonatomic) CGFloat lastTopInset;
 @property(nonatomic) UIEdgeInsets lastSafeInsets;
 @property(nonatomic, strong) NSMutableSet<NSString *> *pendingIcons;
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *iconQueue;
 @property(nonatomic) BOOL iconDrainScheduled;
 @property(nonatomic, strong) LGEntry *iconPickerEntry;
-@property(nonatomic, strong) id nativeSearchObserver;
-// LiveContainer search bars we hid in grid mode, kept for restoration.
-@property(nonatomic, strong) NSHashTable<UIView *> *suppressedSearchViews;
-@property(nonatomic) CFTimeInterval lastSuppressTime;
-// Swallows double taps in the host navigation area, which would otherwise wake
-// LiveContainer's searchable and cover the grid.
-@property(nonatomic, strong) UITapGestureRecognizer *navTapGuard;
-// While the grid covers the page, the native list underneath must not react to
-// anything: the "expand search" state is reached through the list's own gestures
-// (double tap / scroll to top), which live below our overlay and are therefore out
-// of reach for a guard attached to the navigation bar.
+// Host views/gestures frozen while the grid covers the page, restored on exit.
 @property(nonatomic, strong) NSHashTable<UIView *> *hostDisabledViews;
 @property(nonatomic, strong) NSHashTable<UIGestureRecognizer *> *hostDisabledGestures;
 @property(nonatomic, strong) NSHashTable<UIScrollView *> *hostFrozenScrollViews;
 - (CGFloat)lgTopInset;
 - (void)lgSyncLayout;
-- (void)lgSuppressNativeSearch:(BOOL)suppress;
-- (void)lgEnsureNavGuard;
 - (void)scheduleNextIcon;
-- (void)requestHiddenUnlock;
 - (void)applyAppearance;
 - (void)syncIconAppearance;
 - (void)refreshVisibleIcons;
@@ -1232,28 +1154,20 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (NSNumber *)lgSelectedTabViaAccessibility:(NSString *)apps;
 - (NSNumber *)lgNavTitleState:(NSString *)apps;
 - (BOOL)lgViewOnScreen:(UIView *)view;
-- (NSString *)lgNavLabelDump;
-- (CGRect)lgNativeTitleFrame;
 @property(nonatomic) CFTimeInterval lastLaunchTime;
 @property(nonatomic) CFTimeInterval lastTabCheck;
 @property(nonatomic) BOOL loggedLayout;
 @property(nonatomic) BOOL onAppsTab;
-@property(nonatomic) CFTimeInterval lastNativeTitleProbe;
-@property(nonatomic) CGRect cachedNativeTitleFrame;
-@property(nonatomic, strong) UIFont *cachedNativeTitleFont;
 @property(nonatomic, weak) UITabBar *cachedTabBar;
-- (void)lgCollapseHostSearchIfNeeded;
-- (void)lgAdoptHostDoubleTaps:(UIView *)root;
 - (CGFloat)lgNavButtonBottomInBar:(UIView *)bar;
 - (void)lgRefreshRunningBadges;
 - (void)lgCloseEntry:(LGEntry *)entry;
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe;
-- (void)setSearchRevealed:(BOOL)revealed animated:(BOOL)animated;
 - (void)lgUpdateSwitchButton;
 - (void)toggleMode;
-- (void)handleSwitchLongPress:(UILongPressGestureRecognizer *)gesture;
-- (void)lgFreezeHostContent:(BOOL)freeze;
 - (void)refresh;
+- (void)lgFreezeHostContent:(BOOL)freeze;
+- (void)lgFreezeScrollViewsIn:(UIView *)root;
 - (void)finishSpaceDragCancelled:(BOOL)cancelled;
 - (void)rebuildSpaces;
 - (void)layoutSpacesAligned:(BOOL)aligned;
@@ -1270,13 +1184,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.failedIcons = [NSMutableSet new];
     self.pendingIcons = [NSMutableSet new];
     self.iconQueue = [NSMutableArray new];
-    self.suppressedSearchViews = [NSHashTable weakObjectsHashTable];
+    self.entries = @[];
     self.hostDisabledViews = [NSHashTable weakObjectsHashTable];
     self.hostDisabledGestures = [NSHashTable weakObjectsHashTable];
     self.hostFrozenScrollViews = [NSHashTable weakObjectsHashTable];
-    self.adoptedGestures = [NSHashTable weakObjectsHashTable];
-    self.entries = @[];
-    self.filtered = @[];
     self.panel = [UIView new];
     self.panel.backgroundColor = UIColor.systemGroupedBackgroundColor;
     self.panel.accessibilityViewIsModal = YES;
@@ -1293,37 +1204,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.dimView.userInteractionEnabled = NO;
     self.dimView.hidden = YES;
     [self.panel addSubview:self.dimView];
-    self.titleLabel = [UILabel new];
-    self.titleLabel.text = @"App";
-    // Use the font captured from the host's own large title in a previous session.
-    // Without it the first frames draw with the UIFontMetrics-scaled fallback (39pt
-    // line height) and the title visibly shrinks once the probe replaces it with the
-    // host's font (37pt) — the "title shrinks a little on launch" reported on
-    // 2026-11-13. Same story as the title x: measure once, keep forever.
-    UIFont *savedTitleFont = nil;
-    NSData *fontData = [NSUserDefaults.standardUserDefaults dataForKey:LGTitleFont];
-    if (fontData) {
-        savedTitleFont = [NSKeyedUnarchiver unarchivedObjectOfClass:UIFont.class fromData:fontData error:nil];
-    }
-    if ([savedTitleFont isKindOfClass:UIFont.class]) {
-        self.titleLabel.font = savedTitleFont;
-        self.titleLabel.adjustsFontForContentSizeCategory = NO;
-    } else {
-        // First ever launch: no measurement yet. Explicit bold, because
-        // preferredFontForTextStyle does not guarantee the nav-bar weight.
-        UIFont *titleBase = [UIFont systemFontOfSize:34 weight:UIFontWeightBold];
-        self.titleLabel.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleLargeTitle] scaledFontForFont:titleBase];
-        self.titleLabel.adjustsFontForContentSizeCategory = YES;
-    }
-    self.titleLabel.textColor = UIColor.labelColor;
-    [self.panel addSubview:self.titleLabel];
-    self.search = [UISearchBar new];
-    self.search.searchBarStyle = UISearchBarStyleMinimal;
-    self.search.placeholder = @"搜索";
-    self.search.delegate = self;
-    self.search.hidden = YES;   // revealed by pulling the grid down, like the host
-    self.search.searchTextField.backgroundColor = UIColor.tertiarySystemFillColor;
-    [self.panel addSubview:self.search];
     self.currentSpaceID = LGSessionSpaceID ?: LGHomeSpace;
     self.spaceCollections = [NSMutableDictionary new];
     self.loadedSpaces = [NSMutableSet new];
@@ -1358,27 +1238,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.longPress.minimumPressDuration = 0.3;
     self.longPress.delegate = self;   // keep long press off the close badge
     [self.spacesPager addGestureRecognizer:self.longPress];
-    // A control is excluded from the host's double-tap guard. Count taps ourselves
-    // so slight position/timing changes do not fail UIKit's strict triple-tap recognizer.
-    self.footer = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.footer.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    self.footer.titleLabel.adjustsFontForContentSizeCategory = YES;
-    [self.footer setTitleColor:UIColor.secondaryLabelColor forState:UIControlStateNormal];
-    [self.footer addTarget:self action:@selector(footerTapped:) forControlEvents:UIControlEventTouchUpInside];
-    self.footer.accessibilityHint = @"连续点三次解锁隐藏应用";
-    self.footer.accessibilityCustomActions = @[[[UIAccessibilityCustomAction alloc] initWithName:@"解锁隐藏应用" target:self selector:@selector(accessibilityUnlockHiddenApps:)]];
-    [self.panel addSubview:self.footer];
-    // LiveContainer may show its own search field at the top. Mirror its text into
-    // our filter so typing there actually filters the grid (the native list is hidden).
     __weak typeof(self) weakSelf = self;
-    self.nativeSearchObserver = [NSNotificationCenter.defaultCenter addObserverForName:UITextFieldTextDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-        [weakSelf mirrorNativeSearchText:note.object];
-    }];
     self.inactiveObserver = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
         [weakSelf finishSpaceDragCancelled:YES];
     }];
     self.nativeMode = LGSessionNativeMode;
-    self.cachedNativeTitleFrame = CGRectNull;   // nothing measured yet; drives the fast retry
     self.onAppsTab = YES;   // until the tab probe says otherwise
     [self applyMode];
     [self loadBackground];
@@ -1387,8 +1251,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (CGFloat)lgTopInset {
     // Anchor on the bar's *buttons*, not on the bar's height. The bar grows by ~52pt
     // for the large title and again by ~52pt when the search field is revealed; both
-    // of those are counted from the same button row, which never moves. Anything
-    // derived from the total height therefore needs to know which state it is in.
+    // of those are counted from the same button row, which never moves.
     UINavigationController *nav = self.navigationController;
     if (nav && !nav.navigationBarHidden && nav.navigationBar) {
         CGFloat bottom = [self lgNavButtonBottomInBar:nav.navigationBar];
@@ -1403,9 +1266,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     return self.view.safeAreaInsets.top;
 }
 
-// Bottom of the lowest *non-search* control inside the navigation bar. Buttons live in
-// the bar's content row and are the one thing that stays put across large-title and
-// search-expanded states.
+// Bottom of the lowest control inside the navigation bar. Buttons live in the bar's
+// content row and are the one thing that stays put across large-title states.
 - (CGFloat)lgNavButtonBottomInBar:(UIView *)bar {
     CGFloat best = CGFLOAT_MAX;
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:bar];
@@ -1436,22 +1298,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 // offset (the big blank above the toolbar). Re-layout when that geometry moves.
 - (void)lgSyncLayout {
     [self lgUpdateTabVisibility];
-    // Another tab is up: the host page underneath owns the screen, and freezing or
-    // restyling anything from here would hit pages that are not ours.
+    // Another tab is up: the host page underneath owns the screen.
     if (!self.onAppsTab) return;
     if (!self.nativeMode) {
-        // SwiftUI rebuilds the page (and its search bar) on tab switches; re-apply
-        // the suppression, but only a couple of times per second — the walk covers
-        // the whole window.
-        CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-        if (now - self.lastSuppressTime > 0.5) {
-            self.lastSuppressTime = now;
-            [self lgSuppressNativeSearch:YES];
-            [self lgFreezeHostContent:YES];
-            [self lgCollapseHostSearchIfNeeded];
-            [self lgAdoptHostDoubleTaps:self.navigationController.view];
-        }
-        [self lgEnsureNavGuard];
+        [self lgFreezeHostContent:YES];
         CFTimeInterval runningNow = CFAbsoluteTimeGetCurrent();
         if (runningNow - self.lastRunningCheck > 1.0) {
             self.lastRunningCheck = runningNow;
@@ -1460,26 +1310,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     }
     CGFloat top = [self lgTopInset];
     UIEdgeInsets safe = self.view.safeAreaInsets;
-    BOOL hasNativeSearch = !CGRectIsEmpty([self lgTopNativeSearchFrame]);
-    if (fabs(top - self.lastTopInset) > 0.5 || !UIEdgeInsetsEqualToEdgeInsets(safe, self.lastSafeInsets) ||
-        hasNativeSearch != self.hadNativeTopSearch) {
+    if (fabs(top - self.lastTopInset) > 0.5 || !UIEdgeInsetsEqualToEdgeInsets(safe, self.lastSafeInsets)) {
         [self.view setNeedsLayout];
     }
-}
-- (CGRect)lgTopNativeSearchFrame {
-    UIWindow *window = self.view.window;
-    if (!window) return CGRectZero;
-    NSMutableArray<NSValue *> *frames = [NSMutableArray new];
-    LGCollectSearchFields(window.rootViewController.view, self.view, frames);
-    CGRect result = CGRectZero;
-    for (NSValue *value in frames) {
-        CGRect inSelf = [window convertRect:value.CGRectValue toView:self.view];
-        if (inSelf.size.width < 60 || inSelf.size.height < 1) continue;
-        CGFloat topInWindow = [self.view convertRect:inSelf toView:nil].origin.y;
-        if (topInWindow > 220) continue;  // only the search field in the top area matters
-        result = CGRectIsEmpty(result) ? inSelf : CGRectUnion(result, inSelf);
-    }
-    return result;
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -1492,14 +1325,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     if (![NSUserDefaults.standardUserDefaults boolForKey:LGCompactTop]) top += 24;
     self.lastTopInset = [self lgTopInset];
     self.lastSafeInsets = safe;
-    self.hadNativeTopSearch = NO;
     self.panel.frame = self.view.bounds;
     self.backgroundView.frame = self.panel.bounds;
     self.dimView.frame = self.panel.bounds;
     [self lgLayoutContentWithWidth:w height:h top:top safe:safe];
-    CGFloat footerHeight = LGFooterHeight(self.footer.titleLabel.font.lineHeight);
-    CGFloat footerGap = 14;
-    self.footer.frame = CGRectMake(0, MAX(0, h-safe.bottom-footerHeight-footerGap), w, footerHeight);
     // The gear sits just above the tab bar. safeAreaInsets.bottom is the tab bar's
     // own inset, so clamp to its real top edge instead.
     CGFloat bottomLimit = h - safe.bottom;
@@ -1520,164 +1349,25 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
         [self.view.superview bringSubviewToFront:self.view];
     }
     if (self.onAppsTab) {
-        if (!self.nativeMode) [self lgEnsureNavGuard];
         [self lgFreezeHostContent:!self.nativeMode];
     }
     [self syncIconAppearance];
 }
 
-// First large-title label the host has on screen. Used once per session, to compare
-// our hand-drawn "App" against the real one while switching layouts.
-- (UILabel *)lgNativeLargeTitle {
-    UIWindow *window = self.view.window;
-    if (!window || !window.rootViewController) return nil;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window.rootViewController.view];
-    NSUInteger visited = 0;
-    while (queue.count > 0 && visited < 800) {
-        UIView *view = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        visited++;
-        if ([view isKindOfClass:UILabel.class]) {
-            UILabel *label = (UILabel *)view;
-            // Never match our own "App" — it is the same size and would make the
-            // alignment read its own position back.
-            if ([label isDescendantOfView:self.view]) {
-                continue;
-            }
-            if (label.font.pointSize >= 30 && label.font.pointSize <= 40 &&
-                label.text.length > 0 && !label.hidden && label.alpha > 0.05) return label;
-        }
-        for (UIView *sub in view.subviews) if (sub != self.view) [queue addObject:sub];
-    }
-    return nil;
-}
-
-// Native large title frame in our own coordinates. Probed once a second rather than
-// on every layout pass: it walks the whole window, and the value only changes when
-// the host re-lays out. CGRectNull means "not found yet", which makes the caller fall
-// back to its own default.
-- (CGRect)lgNativeTitleFrame {
-    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    // Retry fast until the first success. The first visible frame decides whether the
-    // title sits on the host's 20pt or on the 16pt fallback, and a wrong first frame
-    // is exactly the "title shifts a bit when switching to native" reported on
-    // 2026-11-13: at mount our view has no window yet and the large title is not
-    // rendered, so the probe failed and the title was drawn 4pt left of the host's.
-    // After the first success the 1s cadence is plenty.
-    CFTimeInterval interval = CGRectIsNull(self.cachedNativeTitleFrame) ? 0.15 : 1.0;
-    if (now - self.lastNativeTitleProbe < interval) return self.cachedNativeTitleFrame;
-    self.lastNativeTitleProbe = now;
-    UILabel *label = [self lgNativeLargeTitle];
-    if (!label) return self.cachedNativeTitleFrame;   // keep the last good reading
-    self.cachedNativeTitleFrame = [label convertRect:label.bounds toView:self.view];
-    if (label.font && label.font.pointSize > 0) {
-        self.cachedNativeTitleFont = label.font;
-        // Persist the font object too, so the next launch draws the first frame with
-        // it instead of the scaled fallback (which reads one notch bigger).
-        NSData *fontData = [NSKeyedArchiver archivedDataWithRootObject:label.font
-                                              requiringSecureCoding:NO error:nil];
-        if (fontData) [NSUserDefaults.standardUserDefaults setObject:fontData forKey:LGTitleFont];
-    }
-    CGFloat hostX = CGRectGetMinX(self.cachedNativeTitleFrame);
-    if (hostX > 4 && hostX < 60) {
-        // Persist: the next launch starts on the measured value instead of flashing
-        // the fallback for a fraction of a second.
-        [NSUserDefaults.standardUserDefaults setDouble:hostX forKey:LGTitleX];
-    }
-    return self.cachedNativeTitleFrame;
-}
-
-// One-shot dump of every label inside the host navigation bar. The large title is
-// not a plain UILabel on every iOS version, so guessing its frame from a font size
-// was unreliable; this prints what is actually there.
-- (NSString *)lgNavLabelDump {
-    UIWindow *window = self.view.window;
-    if (!window) return @"(no window)";
-    UINavigationBar *bar = nil;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window];
-    NSUInteger visited = 0;
-    while (queue.count > 0 && visited < 900) {
-        UIView *view = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        visited++;
-        if ([view isKindOfClass:UINavigationBar.class]) { bar = (UINavigationBar *)view; break; }
-        for (UIView *sub in view.subviews) [queue addObject:sub];
-    }
-    if (!bar) return @"(no nav bar)";
-    NSMutableString *out = [NSMutableString string];
-    NSMutableArray<UIView *> *pending = [NSMutableArray arrayWithObject:bar];
-    visited = 0;
-    while (pending.count > 0 && visited < 500 && out.length < 300) {
-        UIView *view = pending.firstObject;
-        [pending removeObjectAtIndex:0];
-        visited++;
-        if ([view isKindOfClass:UILabel.class]) {
-            UILabel *label = (UILabel *)view;
-            if (label.text.length > 0) {
-                [out appendFormat:@"\"%@\" %.0fpt %@  ", label.text, label.font.pointSize,
-                 NSStringFromCGRect([label convertRect:label.bounds toView:self.view])];
-            }
-        }
-        for (UIView *sub in view.subviews) [pending addObject:sub];
-    }
-    return out.length > 0 ? out : @"(no labels)";
-}
-
-// Title / search / grid frames. Split out so revealing the search field can animate
-// just these three without a full layout pass.
+// Grid frame inside the panel. Kept separate from viewDidLayoutSubviews so a
+// compact-top toggle can re-run just this without a full layout pass.
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe {
-    // Probe first (once a second), then borrow the host's font before measuring the
-    // line height, so the title is the same object the native page draws.
-    [self lgNativeTitleFrame];
-    if (self.cachedNativeTitleFont) {
-        self.titleLabel.adjustsFontForContentSizeCategory = NO;
-        self.titleLabel.font = self.cachedNativeTitleFont;
-    }
-    CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
-    // +13 puts the title exactly on the host's 119.333; with the host's font copied
-    // over, the old "2pt too low" reading no longer applies.
-    CGFloat contentTop = top + 13 + titleHeight + 6;
-    self.search.hidden = !self.searchRevealed;
-    // The host list keeps everything on one 16pt vertical line: large title, search
-    // field and row content all start there. UISearchBar adds its own inset inside
-    // that frame, and the value differs between iOS versions, so take the line from
-    // the text field itself instead of hard-coding what that inset is.
-    CGFloat barX = 8;
-    self.search.frame = CGRectMake(barX, contentTop, MAX(0, w - barX * 2), 48);
-    // The title follows the host's own large title, which is the only value guaranteed
-    // to match. The search field is NOT the anchor: on iOS 26 the host title sits at
-    // 20pt while its search text starts at 16pt, so deriving the title x from the
-    // field put it 4pt left — the "shifts right a bit on switching" symptom.
-    CGFloat inset = 16;
-    CGFloat savedX = [NSUserDefaults.standardUserDefaults doubleForKey:LGTitleX];
-    if (savedX > 4 && savedX < 60) inset = savedX;
-    CGRect hostTitle = [self lgNativeTitleFrame];
-    if (!CGRectIsNull(hostTitle)) {
-        CGFloat hostX = CGRectGetMinX(hostTitle);
-        if (hostX > 4 && hostX < 60) inset = hostX;
-    }
-    self.titleLabel.frame = CGRectMake(inset, top + 13, MAX(0, w - inset * 2), titleHeight);
-    CGFloat headerHeight = self.searchRevealed ? 48 : 0;
-    CGFloat footerHeight = LGFooterHeight(self.footer.titleLabel.font.lineHeight);
-    CGFloat footerGap = 14;
-    CGRect frame = CGRectMake(0, contentTop + headerHeight, w,
-        MAX(0, h - (contentTop + headerHeight) - safe.bottom - footerHeight - footerGap - 2));
-    frame.size.height = MAX(0, frame.size.height - 24);
+    CGFloat contentTop = top + 6;
+    CGRect frame = CGRectMake(0, contentTop, w,
+        MAX(0, h - contentTop - safe.bottom - 12));
     BOOL resized = !CGSizeEqualToSize(self.spacesPager.bounds.size, frame.size);
     if (resized && self.draggingCell) [self finishSpaceDragCancelled:YES];
     self.spacesPager.frame = frame;
     self.spaceControl.frame = CGRectMake(64, CGRectGetMaxY(frame), MAX(0, w - 128), 24);
     [self layoutSpacesAligned:resized];
-    // Measure once the overlay actually has a window: on the first mount it does not,
-    // and the host's large title is unreachable, which is why the earlier probe said
-    // "(none)". Reset on every layout switch so both states get a reading.
     if (!self.loggedLayout && self.view.window) {
         self.loggedLayout = YES;
-        CGRect measured = [self lgNativeTitleFrame];
-        NSString *nativeFrame = CGRectIsNull(measured) ? @"(none)" : NSStringFromCGRect(measured);
-        LGLog([NSString stringWithFormat:@"Layout top=%.0f inset=%.0f search=%@ title=%@ nativeTitle=%@ grid=%@ navLabels=%@",
-               top, inset, NSStringFromCGRect(self.search.frame), NSStringFromCGRect(self.titleLabel.frame),
-               nativeFrame, NSStringFromCGRect(frame), [self lgNavLabelDump]]);
+        LGLog([NSString stringWithFormat:@"Layout top=%.0f grid=%@", top, NSStringFromCGRect(frame)]);
     }
 }
 
@@ -1812,7 +1502,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     // does not depend on a probe that may not be able to read the current tab.
     self.panel.hidden = self.nativeMode || !onApps;
     self.switchButton.hidden = !onApps;
-    if (!onApps) { self.footerTapCount = 0; [self finishSpaceDragCancelled:YES]; }
+    if (!onApps) [self finishSpaceDragCancelled:YES];
     // The freeze pass disables every sibling of the overlay — on the shared container
     // that includes the other three tabs, which would leave them unresponsive.
     if (!onApps && !self.nativeMode) [self lgFreezeHostContent:NO];
@@ -1829,37 +1519,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     }
 }
 
-- (void)setSearchRevealed:(BOOL)revealed animated:(BOOL)animated {
-    if (self.searchRevealed == revealed) return;
-    self.searchRevealed = revealed;
-    self.searchToggleTime = CFAbsoluteTimeGetCurrent();
-    void (^changes)(void) = ^{
-        [self lgLayoutContentWithWidth:self.view.bounds.size.width
-                                height:self.view.bounds.size.height
-                                   top:[self lgTopInset] + 2 +
-                                       ([NSUserDefaults.standardUserDefaults boolForKey:LGCompactTop] ? 0 : 24)
-                                  safe:self.view.safeAreaInsets];
-    };
-    if (animated) {
-        [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut
-                         animations:changes completion:nil];
-    } else {
-        changes();
-    }
-    if (!revealed) {
-        self.search.text = @"";
-        [self.search resignFirstResponder];
-        [self filter];
-    }
-}
-
-// Same behaviour as the host list: pull down past the top to reveal the field, scroll
-// up again to put it away. The cooldown keeps the frame change itself from re-triggering.
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView == self.spacesPager) {
         if (self.layingOutSpaces) return;
         [self updateVisibleSpaces];
-        if (self.search.text.length || self.spacesPager.bounds.size.width <= 0) return;
+        if (self.spacesPager.bounds.size.width <= 0) return;
         NSInteger index = MAX(0, MIN((NSInteger)self.spaces.count-1, (NSInteger)llround(scrollView.contentOffset.x / scrollView.bounds.size.width)));
         if (!self.draggingCell && self.spaces.count) {
             self.currentSpaceID = self.spaces[index][@"id"];
@@ -1867,15 +1531,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             self.collection = self.spaceCollections[self.currentSpaceID];
         }
         self.spaceControl.currentPage = index;
-        return;
-    }
-    if (scrollView != self.collection || self.draggingCell || self.layingOutSpaces || self.spacesPager.dragging || self.spacesPager.decelerating) return;
-    if (CFAbsoluteTimeGetCurrent() - self.searchToggleTime < 0.35) return;
-    CGFloat offset = scrollView.contentOffset.y + scrollView.adjustedContentInset.top;
-    if (!self.searchRevealed && offset < -24) {
-        [self setSearchRevealed:YES animated:YES];
-    } else if (self.searchRevealed && offset > 12 && !self.search.isFirstResponder && !self.search.text.length) {
-        [self setSearchRevealed:NO animated:YES];
     }
 }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
@@ -1905,14 +1560,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     if (self.nativeMode) [self finishSpaceDragCancelled:YES];
     self.panel.hidden = self.nativeMode || !self.onAppsTab;
     [self lgUpdateSwitchButton];
-    [self lgSuppressNativeSearch:!self.nativeMode];
     [self lgFreezeHostContent:!self.nativeMode];
-    if (self.nativeMode && self.navTapGuard) {
-        [self.navTapGuard.view removeGestureRecognizer:self.navTapGuard];
-        self.navTapGuard = nil;
-    }
     LGSessionNativeMode = self.nativeMode;
-    self.footerTapCount = 0;
 }
 - (void)updateIconLayout {
     for (UICollectionView *collection in self.spaceCollections.allValues) {
@@ -1926,21 +1575,20 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.presentedViewController.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     [self syncIconAppearance];
 }
-- (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; }
-- (void)showGrid { self.nativeMode = NO; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; [self refresh]; }
+- (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; [self applyMode]; }
+- (void)showGrid { self.nativeMode = NO; self.loggedLayout = NO; [self applyMode]; [self refresh]; }
 - (void)refresh {
     [self.failedIcons removeAllObjects];
     [self.iconQueue removeAllObjects];
     [self.pendingIcons removeAllObjects];
     [self finishSpaceDragCancelled:YES];
-    _hiddenUnlocked = LGSessionHiddenUnlocked;
     NSArray<LGEntry *> *all = LGReadApps(YES);
     NSMutableDictionary *byKey = [NSMutableDictionary new];
     NSMutableArray *keys = [NSMutableArray new], *visible = [NSMutableArray new];
     for (LGEntry *entry in all) {
         NSString *key = LGCustomizationKey(entry);
         byKey[key] = entry; [keys addObject:key];
-        if (!entry.hidden || self.hiddenUnlocked) [visible addObject:entry];
+        if (!entry.hidden) [visible addObject:entry];
     }
     self.allEntriesByKey = byKey;
     self.entries = visible;
@@ -1963,19 +1611,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 }
 - (void)filter {
     [self finishSpaceDragCancelled:YES];
-    NSString *query = self.search.text ?: @"";
-    self.filtered = [self.entries filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(LGEntry *entry, NSDictionary *bindings) {
-        return query.length == 0 || [entry.name localizedCaseInsensitiveContainsString:query] ||
-            [entry.originalName localizedCaseInsensitiveContainsString:query];
-    }]];
     [self rebuildSpaces];
-    NSString *fmt = [LGGet(NSUserDefaults.class, @"lcMainBundle") localizedStringForKey:@"lc.appList.appCounter" value:@"共 %lld 个 App" table:nil];
-    if (![fmt isKindOfClass:NSString.class] || fmt.length == 0) fmt = @"共 %lld 个 App";
-    NSString *counter = [NSString localizedStringWithFormat:fmt, (long long)self.filtered.count];
-    [self.footer setTitle:counter forState:UIControlStateNormal];
 }
-- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText { [self filter]; }
-- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar { [searchBar resignFirstResponder]; }
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
     return [self.loadedSpaces containsObject:collectionView.accessibilityIdentifier] ? [self entriesForCollection:collectionView].count : 0;
 }
@@ -2157,10 +1794,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     NSArray *items = [self entriesForCollection:collectionView];
     if (self.draggingCell || indexPath.item >= (NSInteger)items.count) return;
     LGEntry *entry = items[indexPath.item];
-    // Hidden entries are shown only after unlocking, so they must stay launchable;
-    // only damaged metadata (or a stale hidden entry) is dropped here.
+    // Drops damaged metadata and stale hidden entries.
     LGEntryState state = LGEntryStateFor(entry.url);
-    if (state == LGEntryStateDamaged || (state == LGEntryStateHidden && !self.hiddenUnlocked)) {
+    if (state == LGEntryStateDamaged || state == LGEntryStateHidden) {
         [self refresh];
         return;
     }
@@ -2503,7 +2139,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     LGLog(@"Custom icon saved");
 }
 - (void)renameEntry:(LGEntry *)entry {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"修改应用名称" message:@"同步网格和原生列表；网格搜索仍可使用原名称。" preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"修改应用名称" message:@"同步网格和原生列表。" preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
         field.text = entry.name;
         field.placeholder = entry.originalName;
@@ -2623,9 +2259,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
         for (NSString *key in space[@"apps"]) if (byKey[key]) [items addObject:byKey[key]];
         pageEntries[space[@"id"]] = items;
     }
-    pageEntries[@"search"] = self.filtered ?: @[];
     self.spaceEntries = pageEntries;
-    self.displaySpaceIDs = self.search.text.length ? @[@"search"] : [self.spaces valueForKey:@"id"];
+    self.displaySpaceIDs = [self.spaces valueForKey:@"id"];
     for (NSString *key in self.spaceCollections.allKeys) {
         if (![self.displaySpaceIDs containsObject:key]) {
             if ([self.loadedSpaces containsObject:key]) self.spaceOffsets[key] = @(MAX(0, self.spaceCollections[key].contentOffset.y));
@@ -2634,8 +2269,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             [self.loadedSpaces removeObject:key];
         }
     }
-    NSMutableSet *retainedOffsets = [NSMutableSet setWithArray:[self.spaces valueForKey:@"id"]];
-    [retainedOffsets addObject:@"search"];
+    NSSet *retainedOffsets = [NSSet setWithArray:self.displaySpaceIDs];
     for (NSString *key in self.spaceOffsets.allKeys) if (![retainedOffsets containsObject:key]) [self.spaceOffsets removeObjectForKey:key];
     for (NSString *key in self.displaySpaceIDs) {
         if (!self.spaceCollections[key]) self.spaceCollections[key] = [self newSpaceCollection:key];
@@ -2643,9 +2277,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     }
     if (LGSpaceIndex(self.spaces, self.currentSpaceID) == NSNotFound) self.currentSpaceID = LGHomeSpace;
     LGSessionSpaceID = self.currentSpaceID;
-    self.collection = self.spaceCollections[self.search.text.length ? @"search" : self.currentSpaceID];
-    self.spacesPager.scrollEnabled = !self.draggingCell && !self.search.text.length && self.spaces.count > 1;
-    self.spaceControl.hidden = self.search.text.length > 0;
+    self.collection = self.spaceCollections[self.currentSpaceID];
+    self.spacesPager.scrollEnabled = !self.draggingCell && self.spaces.count > 1;
+    self.spaceControl.hidden = NO;
     self.spaceControl.enabled = !self.draggingCell;
     self.spaceControl.numberOfPages = self.spaces.count;
     for (NSUInteger i = 0; i < self.spaces.count; i++) {
@@ -2670,7 +2304,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.spacesPager.contentSize = CGSizeMake(size.width * self.displaySpaceIDs.count, size.height);
     if (aligned) {
         self.spaceTransitioning = NO;
-        NSUInteger index = self.search.text.length ? 0 : LGSpaceIndex(self.spaces, self.currentSpaceID);
+        NSUInteger index = LGSpaceIndex(self.spaces, self.currentSpaceID);
         [self.spacesPager setContentOffset:CGPointMake((index == NSNotFound ? 0 : index) * size.width, 0) animated:NO];
     }
     self.layingOutSpaces = NO;
@@ -2704,7 +2338,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     }
 }
 - (void)selectSpaceAtIndex:(NSUInteger)index animated:(BOOL)animated {
-    if (index >= self.spaces.count || self.search.text.length) return;
+    if (index >= self.spaces.count) return;
     self.currentSpaceID = self.spaces[index][@"id"];
     LGSessionSpaceID = self.currentSpaceID;
     self.collection = self.spaceCollections[self.currentSpaceID];
@@ -2808,7 +2442,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     [self moveDraggedAppToVisibleIndex:[self dragTargetIndexAtPoint:point]];
 }
 - (void)beginSpaceDrag {
-    if (self.search.text.length) return;
     [self.view endEditing:YES];
     UICollectionViewCell *cell = [self.collection cellForItemAtIndexPath:self.pressIndexPath];
     UIView *snapshot = [cell snapshotViewAfterScreenUpdates:NO];
@@ -3063,154 +2696,18 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     if (group && [[group stringForKey:@"LCAppSortType"] isEqualToString:@"custom"]) [group setObject:nativeOrder forKey:@"LCCustomSortOrder"];
 }
 
-#pragma mark - Hidden apps unlock
-
-- (void)footerTapped:(UIButton *)sender {
-    if (self.hiddenUnlocked || self.unlockContext || !self.onAppsTab || self.nativeMode) return;
-    CFTimeInterval now = CACurrentMediaTime();
-    self.footerTapCount = LGNextTapCount(self.footerTapCount, self.lastFooterTap, now);
-    self.lastFooterTap = now;
-    if (self.footerTapCount < 3) return;
-    self.footerTapCount = 0;
-    [self requestHiddenUnlock];
-}
-- (BOOL)accessibilityUnlockHiddenApps:(UIAccessibilityCustomAction *)action {
-    [self requestHiddenUnlock];
-    return YES;
-}
-- (void)requestHiddenUnlock {
-    if (self.hiddenUnlocked || self.unlockContext || self.presentedViewController || !self.onAppsTab || self.nativeMode) return;
-    LGInteractionFeedback(self.view);
-    LGLog(@"Hidden unlock requested");
-    LAContext *context = [LAContext new];
-    NSError *error = nil;
-    if (![context canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&error]) {
-        if (error.code == LAErrorPasscodeNotSet) {
-            [self setHiddenUnlocked:YES];
-        } else {
-            [self showAlertTitle:@"无法解锁隐藏应用" message:@"此设备没有可用的面容 ID 或密码。"];
-        }
-        return;
-    }
-    self.unlockContext = context;
-    __weak typeof(self) weakSelf = self;
-    [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication localizedReason:@"解锁隐藏应用" reply:^(BOOL success, NSError *authError) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LGGridController *grid = weakSelf;
-            if (!grid || grid.unlockContext != context) return;
-            grid.unlockContext = nil;
-            if (success) {
-                [grid setHiddenUnlocked:YES];
-            } else if (authError.code != LAErrorUserCancel && authError.code != LAErrorSystemCancel) {
-                [grid showAlertTitle:@"解锁失败" message:authError.localizedDescription ?: @"认证未通过。"];
-            }
-        });
-    }];
-}
 - (void)dealloc {
-    [self.unlockContext invalidate];
     [self.dragTimer invalidate];
     if (self.inactiveObserver) [NSNotificationCenter.defaultCenter removeObserver:self.inactiveObserver];
-    if (self.nativeSearchObserver) [NSNotificationCenter.defaultCenter removeObserver:self.nativeSearchObserver];
-    [self.navTapGuard.view removeGestureRecognizer:self.navTapGuard];
-    // Never leave the host with a hidden search bar.
-    [self lgSuppressNativeSearch:NO];
     [self lgFreezeHostContent:NO];
 }
-- (void)setHiddenUnlocked:(BOOL)unlocked {
-    LGSessionHiddenUnlocked = unlocked;
-    _hiddenUnlocked = unlocked;
-    [self refresh];
-    LGLog(@"Hidden apps unlocked for this session");
-}
 
-#pragma mark - Host search suppression / navigation guard
+#pragma mark - Host content freeze
 
-// LiveContainer's searchable sits in the navigation area. A double tap up there
-// wakes it and its presentation covers our own search field, so the grid loses both
-// its search bar and the space it occupied. Hiding the bar removes the entry point;
-// the original state is restored in native mode.
-- (void)lgSuppressNativeSearch:(BOOL)suppress {
-    if (suppress) {
-        UIWindow *window = self.view.window;
-        if (!window) return;
-        NSMutableArray<UIView *> *bars = [NSMutableArray array];
-        LGCollectSearchBars(window.rootViewController.view, self.view, bars);
-        BOOL changed = NO;
-        for (UIView *bar in bars) {
-            if (bar.hidden && !bar.userInteractionEnabled) continue;
-            [self.suppressedSearchViews addObject:bar];
-            bar.hidden = YES;
-            bar.userInteractionEnabled = NO;
-            changed = YES;
-        }
-        // The native field no longer reserves space at the top, so our own header has
-        // to move up; without this the grid keeps the old offset for a frame.
-        if (changed) [self.view setNeedsLayout];
-    } else {
-        for (UIView *bar in self.suppressedSearchViews.allObjects) {
-            bar.hidden = NO;
-            bar.userInteractionEnabled = YES;
-        }
-        if (self.suppressedSearchViews.count > 0) [self.view setNeedsLayout];
-        [self.suppressedSearchViews removeAllObjects];
-    }
-}
-
-// Swallow double taps in the host navigation area. Buttons are excluded so ➕ / ❓ /
-// 🔗 / 排序 keep their single-tap behaviour; the guard only eats taps that land on
-// blank navigation chrome.
-- (void)lgEnsureNavGuard {
-    if (self.nativeMode) return;
-    UIView *navView = self.navigationController.view;
-    if (!navView) return;
-    if (self.navTapGuard.view == navView) return;
-    [self.navTapGuard.view removeGestureRecognizer:self.navTapGuard];
-    self.navTapGuard = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(lgNavTapGuardFired:)];
-    self.navTapGuard.numberOfTapsRequired = 2;
-    self.navTapGuard.cancelsTouchesInView = YES;
-    self.navTapGuard.delegate = self;
-    [navView addGestureRecognizer:self.navTapGuard];
-    [self lgAdoptHostDoubleTaps:navView];
-}
-
-// cancelsTouchesInView only stops touch delivery, not another recognizer from
-// recognising. Making the host's own double taps wait for ours is what actually
-// keeps LiveContainer's searchable from firing.
-- (void)lgAdoptHostDoubleTaps:(UIView *)root {
-    if (!self.navTapGuard) return;
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
-    NSUInteger visited = 0, adopted = 0;
-    while (stack.count > 0 && visited < 500) {
-        UIView *view = stack.lastObject;
-        [stack removeLastObject];
-        // Never make the grid's footer or its own controls wait for a host double tap.
-        if (view == self.view) continue;
-        visited++;
-        for (UIGestureRecognizer *gesture in view.gestureRecognizers) {
-            if (gesture == self.navTapGuard) continue;
-            if (![gesture isKindOfClass:UITapGestureRecognizer.class]) continue;
-            if (((UITapGestureRecognizer *)gesture).numberOfTapsRequired != 2) continue;
-            if ([self.adoptedGestures containsObject:gesture]) continue;
-            @try { [gesture requireGestureRecognizerToFail:self.navTapGuard]; } @catch (__unused NSException *e) { continue; }
-            [self.adoptedGestures addObject:gesture];
-            adopted++;
-        }
-        [stack addObjectsFromArray:view.subviews];
-    }
-    // Only new adoptions are worth a line, and only once per session: the rescan runs
-    // twice a second and used to print forever.
-    if (adopted > 0 && !self.loggedNavAdoption) {
-        self.loggedNavAdoption = YES;
-        LGLog([NSString stringWithFormat:@"Nav guard adopted %lu host double tap(s)", (unsigned long)adopted]);
-    }
-}
-
-// The expanded-search state is not a navigation-bar gesture: LiveContainer's own
-// list reacts to a double tap / scroll-to-top and asks the search field to reveal,
-// which grows the navigation bar and pushes everything down. Our overlay sits on
-// top of that list, so the only reliable fix is to take the list's input away while
-// the grid is showing. Everything recorded here is restored when the grid hides.
+// While the grid covers the page, the native list underneath must not react to
+// anything (scrolling to top would reveal LiveContainer's own search field and
+// grow the navigation bar, pushing everything down). Everything recorded here is
+// restored when the grid hides or the user returns to the native list.
 - (void)lgFreezeHostContent:(BOOL)freeze {
     UIView *host = self.view.superview;
     if (!host) return;
@@ -3256,57 +2753,24 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     }
 }
 
-// Second layer: if the search UI still went active (SwiftUI can drive it without a
-// recognizer we can see), collapse it right away instead of leaving a blank sheet
-// covering the grid.
-- (void)lgCollapseHostSearchIfNeeded {
-    UINavigationController *nav = self.navigationController;
-    if (!nav) return;
-    UINavigationItem *item = nav.topViewController.navigationItem ?: self.parentViewController.navigationItem;
-    if (@available(iOS 13.0, *)) {
-        UISearchController *search = item.searchController;
-        if (search && search.isActive) {
-            search.active = NO;
-            LGLog(@"Collapsed an activated host search");
-        }
-    }
-}
-- (void)lgNavTapGuardFired:(UITapGestureRecognizer *)gesture {
-    LGLog(@"Swallowed a double tap in the host navigation area");
-}
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     if (gestureRecognizer == self.longPress) {
         // The close badge is a button inside the cell; long pressing it must not start a
         // drag or open the cell menu.
         UIView *view = touch.view;
-        if ([view isKindOfClass:UIButton.class] || [view.superview isKindOfClass:UIButton.class]) return NO;
-        return YES;
+        return !([view isKindOfClass:UIButton.class] || [view.superview isKindOfClass:UIButton.class]);
     }
-    if (gestureRecognizer != self.navTapGuard) return YES;
-    if ([touch.view isDescendantOfView:self.view]) return NO;
-    return !LGIsControlLike(touch.view);
+    return YES;
 }
 
-- (void)mirrorNativeSearchText:(id)object {
-    if (![object isKindOfClass:UITextField.class] || self.nativeMode) return;
-    UITextField *field = (UITextField *)object;
-    if ([field isDescendantOfView:self.view]) return;  // our own search bar
-    if (![NSStringFromClass(field.class) containsString:@"Search"]) return;
-    if (!self.search.hidden) return;                   // native field is not the visible one
-    NSString *text = field.text ?: @"";
-    if ([self.search.text isEqualToString:text]) return;
-    self.search.text = text;
-    [self filter];
-}
 - (void)showSettings {
     if (self.presentedViewController) return;
     LGSheetController *sheet = [LGSheetController new];
     sheet.nativeMode = self.nativeMode;
     sheet.summary = self.nativeMode
         ? @"原生列表模式下，网格设置暂不可用"
-        : [NSString stringWithFormat:@"共 %lu 个应用 · 隐藏 %lu · 冲突 %lu · 异常 %lu",
+        : [NSString stringWithFormat:@"共 %lu 个应用 · 冲突 %lu · 异常 %lu",
            (unsigned long)self.entries.count,
-           (unsigned long)LGCountHidden,
            (unsigned long)LGCountAmbiguous,
            (unsigned long)LGCountDamaged];
     sheet.columns = [NSUserDefaults.standardUserDefaults integerForKey:LGColumns];
@@ -3783,10 +3247,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
             [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
                 LGTick();
                 // Pick up apps installed/removed while the host was in background.
-                for (LGGridController *grid in LGOverlays) {
-                    grid.footerTapCount = 0;
-                    [grid refresh];
-                }
+                for (LGGridController *grid in LGOverlays) [grid refresh];
             }];
         });
     }

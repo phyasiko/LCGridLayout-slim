@@ -13,7 +13,7 @@ python3 scripts/test_icon_cache.py
 bash scripts/build.sh
 ```
 
-BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已有版本产物。没有真机结果不得声称 UI、Face ID、振动或冷启动性能通过。设备清单见 TESTING.md。
+BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已有版本产物。没有真机结果不得声称 UI、振动或冷启动性能通过。设备清单见 TESTING.md。
 
 ## 结构与边界
 
@@ -33,13 +33,10 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 | 单应用定制 | LGCustomizationKey / LGCustomization / LGSaveCustomization；renameEntry、saveCustomIcon、resetCustomization |
 | 相册流程 | chooseImageForEntry:retries:；entry=nil 表示背景；picker 回调捕获本次 entry，取消不写入 |
 | 最终图标与补全 | LGRenderedIconCache / LGIconResourceRevision / configureIconForEntry；requestIconForEntry → scheduleNextIcon → generateIconForEntry；按需生成、按 key 丢弃旧回调 |
-| 三击解锁 | footerTapped → LGNextTapCount → requestHiddenUnlock；LAContext 防重入 |
-| 导航手势 | lgAdoptHostDoubleTaps 跳过整个插件视图且只匹配恰好双击；shouldReceiveTouch 拒绝插件区域 |
 | 触觉请求与诊断 | LGHaptics / LGInteractionFeedback；懒加载保留的 Core Haptics、绑定视图的 UIKit 回退、设置双测试入口 |
 | 原生同步 | LGNativeCustomization / LGNativeCustomizationKey / LGInstallNativeCustomizationHooks；实际 Info.plist 身份校验，每个定制对象路径只读一次 |
 | 多空间 | LGNormalizeSpaces / LGMoveSpaceApp / LGTransferSpaceApp；rebuildSpaces / updateVisibleSpaces / spaceDragTick / finishSpaceDragCancelled: |
 | 冷启动模式 | LGSessionNativeMode，仅进程内变量；启动移除旧 LCGridLayout.nativeList 偏好 |
-| 隐藏解锁状态 | LGSessionHiddenUnlocked，仅进程内变量；认证后设置，页面 refresh 读取，重启清空 |
 
 ## 持久化
 
@@ -51,7 +48,7 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 - LCGridLayout.iconScale：默认 1，范围 0.75–1.25，滑条中点为 1。
 - LCGridLayout.appearance：0 跟随系统、1 浅色、2 深色，非法值回退系统。
 - LCGridLayout.customizations：按 local/shared、bundle id、folder 组合标识，记录可选 name 和 icon 文件名。绝不能写到 Info.plist 或改变启动 folder/container。
-- LCGridLayout.titleX / titleFont：沿用分支的标题测量缓存。
+- 0.0.6 精简版不再写入 LCGridLayout.titleX / titleFont；旧键留在用户偏好中不影响运行。
 
 文件：Library/Application Support/LCGridLayout/background.jpg；Icons/<随机 UUID>.png 为 512px 自定义图标。只允许该目录中的单层 PNG 文件名。原子写入新图标后更新映射，再清旧文件；恢复一项时保留另一项；从网格卸载时清理对应定制。
 
@@ -62,10 +59,8 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 - 所有 UI 在主线程；没有把 UIKit 图标生成器挪到后台。每个图标请求完成后延迟 16ms 再处理下一项，避免同一时刻提交全部应用。NSCache countLimit=150、totalCostLimit=32MB，按解码像素估算成本。
 - 图标基准手机 64pt、iPad 76pt，最大不超过 cellWidth-8；名称行与 cell 高度同步变化。缓存中没有尺寸维度，拖动大小滑条不重建图标。
 - 缓存 key 包含稳定应用身份、图标版本/资源元数据指纹、有效外观、屏幕尺度、渲染版本/参数、LC/iOS 环境及自定义文件名/指纹；生成前后均校验当前 key。大小滑条改变视图尺寸，不改变源图渲染参数。
-- 三击是 UIButton 的 touchUpInside 计数，相邻点击 <=0.65 秒；不是挂在导航容器上的全局手势。底部高度至少 44pt；切模式、离开 App 标签和回前台清除未完成的计数。
-- 认证取消/失败后释放 pending context，可重新请求；不得为了灵敏度绕过设备认证。无设备密码时沿用基线的允许分支。
 - 长按只在菜单实际准备展示、成功开始空间拖动、设置长按识别时请求振动；不要每次 Changed 都振动。系统振动设置与硬件能力由用户控制。
-- 自定义名称只影响展示/搜索/默认名称排序，启动仍使用原 folder/container。图片只保存在插件目录，默认中心裁切，不增加第三方裁图依赖。
+- 自定义名称只影响展示和默认名称排序，启动仍使用原 folder/container。图片只保存在插件目录，默认中心裁切，不增加第三方裁图依赖。
 
 ## 测试说明
 
@@ -94,11 +89,11 @@ scripts/test_icon_cache.py 使用真实 Foundation/ImageIO 执行提取的缓存
 
 ## 0.0.5 实现注意事项
 
-- 单个水平分页 UIScrollView，内部各空间一个纵向 UICollectionView；self.collection 始终表示当前空间（搜索时为 search）。数据源必须调用 entriesForCollection:，不能用全局 filtered 当作当前页。filtered 用于全局搜索和总计数。
+- 单个水平分页 UIScrollView，内部各空间一个纵向 UICollectionView；self.collection 始终表示当前空间。数据源必须调用 entriesForCollection:，不存在搜索伪空间和全局 filtered 列表。
 - normalized spaces 是不可变快照，模型函数只返回新数组。拖动前保留完整快照，跨页期间允许临时空页；松手 normalize + saveOrder，一次保存空间及全部页的扁平顺序。取消恢复快照，不持久化中间状态。主空间从不删除。
-- refresh 读取 LGReadApps(YES) 构建完整身份集合，再按本次解锁状态构建可见 entries；只在已解锁列表上显示/搜索。隐藏应用仍在 knownKeys，不能因为不可见而删除其空间。
+- refresh 读取 LGReadApps(YES) 构建完整身份集合，再构建可见 entries（不含隐藏应用）。隐藏应用仍在 knownKeys，不能因为不可见而删除其空间。
 - 仅与 pager.bounds 相交的页加入 loadedSpaces，其余数据源返回 0 个单元格。卸载离屏单元格时暂存纵向偏移，回页时恢复。数据变更先 reload 发布计数，再改页框/偏移，避免 UIKit 取旧索引。
 - 长按菜单保留原有 0.3s 识别 / 0.35s 停留逻辑；移动 >6pt 开始快照拖动。取消 UICollectionView 内置单页 interactive movement，统一由 spaceDragTick 操作空间模型，避免跨 collection 时丢失手势。
 - 快照跟随每次触摸；重排、边缘检测及纵向自动滚动最多 20Hz，timer 放 common modes。水平边缘 28pt，停留 0.55s 翻页；使用 UIScrollView 动画完成回调控制下一次重排，1s 超时对齐恢复。上下边缘 36pt，每 tick 滚动 12pt。
-- 拖动中的空页不删除；已有长页落位选择手指附近单元格，避免跨页后直接落到不可见的末尾。搜索中不允许拖动；切后台、模式/标签、尺寸变化或落到网格外时取消并还原。
-- 不增加 hooks，不改启动 URL、容器、原生名称图标接口、三击认证或触觉实现。页面切换本身不额外发振动。不要宣称真机翻页、自动滚动或冷启动性能通过，直到有真实观察。
+- 拖动中的空页不删除；已有长页落位选择手指附近单元格，避免跨页后直接落到不可见的末尾。切后台、模式/标签、尺寸变化或落到网格外时取消并还原。
+- 不增加 hooks，不改启动 URL、容器、原生名称图标接口或触觉实现。页面切换本身不额外发振动。不要宣称真机翻页、自动滚动或冷启动性能通过，直到有真实观察。
