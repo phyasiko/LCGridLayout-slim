@@ -1271,7 +1271,19 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 // Native list mode shows a trimmed sheet: grid settings are meaningless while
 // the grid is not on screen.
 @property(nonatomic) BOOL nativeMode;
+@property(nonatomic, strong) NSMutableArray<UILabel *> *lgPrimaryLabels;
+@property(nonatomic, strong) NSMutableArray<UILabel *> *lgSecondaryLabels;
+@property(nonatomic, strong) NSMutableArray<UIView *> *lgCards;
+@property(nonatomic, strong) NSMutableArray<UIView *> *lgSeparators;
 @property(nonatomic, copy) void (^handler)(LGSheetAction action, CGFloat value);
+- (BOOL)lgIsDark;
+- (UIColor *)lgSheetTextColor;
+- (UIColor *)lgSheetSecondaryTextColor;
+- (UIColor *)lgSheetPageColor;
+- (UIColor *)lgSheetCardColor;
+- (UIColor *)lgSheetSeparatorColor;
+- (void)lgApplyColors;
+- (void)lgRegisterLabel:(UILabel *)label secondary:(BOOL)secondary;
 - (UIView *)headerView;
 - (void)buildNativeBranchInRoot:(UIStackView *)root;
 - (UIView *)rowWithTitle:(NSString *)title control:(UIView *)control;
@@ -1310,23 +1322,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) CFTimeInterval lastDragTick;
 @property(nonatomic, strong) id inactiveObserver;
 @property(nonatomic) CFTimeInterval lastRunningCheck;
-// Single entry point now lives on the "App" large title: tap toggles grid /
-// native list, long press opens the settings sheet. On the grid page the
-// gestures sit on our own titleLabel; in native mode they are attached to the
-// host's large-title label and removed again when leaving the Apps tab.
-@property(nonatomic, strong) UITapGestureRecognizer *titleTap;
+// This build always opens in the grid and has no native/grid switch. A long
+// press on our own "App" title is kept as the settings entry point only.
 @property(nonatomic, strong) UILongPressGestureRecognizer *titlePress;
 @property(nonatomic, strong) UILabel *inlineTitleLabel;
-@property(nonatomic, strong) UITapGestureRecognizer *inlineTitleTap;
 @property(nonatomic, strong) UILongPressGestureRecognizer *inlineTitlePress;
-@property(nonatomic, weak) UILabel *lgHostTitleLabel;
-@property(nonatomic) CFTimeInterval lastTitleDiag;
-@property(nonatomic, strong) UITapGestureRecognizer *lgHostTitleTap;
-@property(nonatomic, strong) UILongPressGestureRecognizer *lgHostTitlePress;
-@property(nonatomic, strong) UIView *lgTitleHitView;
-@property(nonatomic) BOOL lgHostTitleWasInteractive;
-@property(nonatomic) UIAccessibilityTraits lgHostTitleOldTraits;
-@property(nonatomic, copy) NSString *lgHostTitleOldHint;
 @property(nonatomic, strong) NSArray<LGEntry *> *entries;
 @property(nonatomic, strong) NSMutableSet<NSString *> *failedIcons;
 @property(nonatomic, copy) NSString *lastIconContext;
@@ -1369,8 +1369,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic, strong) NSHashTable<UILabel *> *suppressedHostInlineTitles;
 @property(nonatomic, strong) NSMapTable<UILabel *, NSArray<NSNumber *> *> *suppressedHostInlineStates;
 @property(nonatomic) CFTimeInterval lastSuppressTime;
-// Host title gesture attach state: SwiftUI rebuilds the label on appearance changes.
-@property(nonatomic) CFTimeInterval lastHostTitleLongPress;
 // Event-driven app directory watch (no polling): a vnode source on the two
 // Applications roots fires when LiveContainer installs, replaces or deletes an
 // app, and triggers one coalesced refresh.
@@ -1417,11 +1415,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)lgUpdateEdgeFades;
 - (CGFloat)lgFloatingTabTopForHeight:(CGFloat)h safe:(UIEdgeInsets)safe;
 - (void)lgUpdateTitleCollapse;
-- (void)lgAttachHostTitleGestures:(BOOL)attach;
-- (void)lgDetachHostTitleGestures;
-- (UILabel *)lgNativeInlineTitle;
-- (BOOL)lgTitleLabelOnScreen:(UILabel *)label;
-- (void)toggleMode;
 - (void)refresh;
 - (void)finishSpaceDragCancelled:(BOOL)cancelled;
 - (void)rebuildSpaces;
@@ -1653,22 +1646,17 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     // UIPageControl dots are intentionally gone (user does not want the dot).
     [self.panel bringSubviewToFront:self.titleLabel];
     [self.panel bringSubviewToFront:self.inlineTitleLabel];
-    // The "App" title is the single entry point: tap switches layout, long press
-    // opens settings. The old bottom-right blue switch button is gone; its two
-    // gestures live here.
+    // This build has no native/grid switch. The title keeps only a long press
+    // that opens the grid settings sheet.
     self.titleLabel.userInteractionEnabled = YES;
     self.titleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
-    self.titleLabel.accessibilityHint = @"点按切换原生列表 / 宫格，长按打开网格设置";
-    self.titleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMode)];
-    [self.titleLabel addGestureRecognizer:self.titleTap];
+    self.titleLabel.accessibilityHint = @"长按打开网格设置";
     self.titlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
     self.titlePress.minimumPressDuration = 0.45;
     [self.titleLabel addGestureRecognizer:self.titlePress];
     self.inlineTitleLabel.userInteractionEnabled = YES;
     self.inlineTitleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
-    self.inlineTitleLabel.accessibilityHint = @"点按切换原生列表 / 宫格，长按打开网格设置";
-    self.inlineTitleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMode)];
-    [self.inlineTitleLabel addGestureRecognizer:self.inlineTitleTap];
+    self.inlineTitleLabel.accessibilityHint = @"长按打开网格设置";
     self.inlineTitlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
     self.inlineTitlePress.minimumPressDuration = 0.45;
     [self.inlineTitleLabel addGestureRecognizer:self.inlineTitlePress];
@@ -1740,55 +1728,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [cands addObject:@"apps"];
     for (NSString *cand in cands) if ([cand isEqualToString:t]) return YES;
     return NO;
-}
-
-// Collapsed inline title in the navigation bar ("App", 12–30pt). The native list
-// always keeps it on screen once the large title scrolls away, so the title
-// gestures stay reachable there too. iOS 26 can render the floating capsule
-// outside UINavigationBar's subtree, so fall back to a top-of-window probe.
-- (UILabel *)lgNativeInlineTitle {
-    UINavigationBar *bar = self.navigationController.navigationBar;
-    // Never put a possibly-nil window in an @[] literal: that throws
-    // "attempt to insert nil object". Cold start mounts the grid before the host
-    // page has a window.
-    UIWindow *window = self.view.window;
-    NSArray<UIView *> *roots = (window && bar && !bar.hidden) ? @[bar, window] : (window ? @[window] : @[]);
-    for (UIView *root in roots) {
-        if (!root) continue;
-        BOOL fromWindow = (root == self.view.window);
-        NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
-        NSUInteger visited = 0;
-        while (queue.count > 0 && visited < 600) {
-            UIView *view = queue.firstObject;
-            [queue removeObjectAtIndex:0];
-            visited++;
-            if (view != root && [view isDescendantOfView:self.view]) continue;
-            if ([view isKindOfClass:UILabel.class]) {
-                UILabel *label = (UILabel *)view;
-                if (label.window && !label.hidden && label.alpha > 0.05 && label.text.length > 0 &&
-                    label.font.pointSize >= 12 && label.font.pointSize <= 30 &&
-                    [self lgTitleTextMatches:label.text]) {
-                    if (!fromWindow || CGRectGetMinY([label convertRect:label.bounds toView:label.window]) < 140) return label;
-                }
-            }
-            if (view.subviews.count > 0 && visited < 600) [queue addObjectsFromArray:view.subviews];
-        }
-    }
-    return nil;
-}
-
-// The view that actually receives a touch at the label's center. iOS 26 wraps the
-// inline title in a glass capsule and hit-testing can return that wrapper instead
-// of the label; a gesture on the label then never fires. Only a compact wrapper
-// (a title capsule, not the whole bar) is accepted, so the bar never becomes one
-// big switch button.
-- (BOOL)lgTitleLabelOnScreen:(UILabel *)label {
-    if (!label || !label.window || label.hidden || label.alpha <= 0.05) return NO;
-    CGRect rect = [label convertRect:label.bounds toView:label.window];
-    if (CGRectIsEmpty(rect) || !CGRectIntersectsRect(rect, label.window.bounds)) return NO;
-    // Once the large title scrolls up past the window it is still technically in
-    // the hierarchy; only accept titles that sit in the top strip of the screen.
-    return CGRectGetMinY(rect) >= -2 && CGRectGetMidY(rect) < label.window.bounds.size.height * 0.45;
 }
 
 // Native large title frame in our own coordinates. Probed once a second rather than
@@ -1876,9 +1815,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [self lgUpdateTabVisibility];
     // Another tab is up: the host page underneath owns the screen.
     if (!self.onAppsTab) return;
-    // SwiftUI may rebuild the page (and its large title) after a tab switch or
-    // appearance change; re-attach the title gestures whenever the label was replaced.
-    if (self.nativeMode) [self lgAttachHostTitleGestures:YES];
     if (!self.nativeMode) {
         CFTimeInterval now = CFAbsoluteTimeGetCurrent();
         // SwiftUI rebuilds the page (and its search bar / title) on tab switches
@@ -1920,8 +1856,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     // that runs, and the panel has to be visible again in this same frame or the
     // native list paints once underneath it.
     [self lgUpdateTabVisibilityForce:YES];
-    if (self.onAppsTab && self.nativeMode) [self lgAttachHostTitleGestures:YES];
-    else [self lgAttachHostTitleGestures:NO];
     // SwiftUI re-inserts its page view when a tab returns, which can put it above the
     // overlay until the next tick; do it here so the frame is already correct.
     if (self.view.superview && self.view.superview.subviews.lastObject != self.view) {
@@ -2244,8 +2178,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.panel.hidden = self.nativeMode;
     if (!onApps) [self finishSpaceDragCancelled:YES];
     [self lgSuppressHostInlineTitle:onApps && !self.nativeMode];
-    if (onApps && self.nativeMode) [self lgAttachHostTitleGestures:YES];
-    else [self lgAttachHostTitleGestures:NO];
     NSInteger current = state ? (state.boolValue ? 1 : 0) : -1;
     static NSInteger lastState = -2;
     if (current != lastState) {
@@ -2281,119 +2213,8 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     if (scrollView == self.spacesPager) self.spaceTransitioning = NO;
 }
 
-// The host's "App" title is the entry point in native mode. A transparent view
-// covering exactly the title text is put on top of the window and carries the
-// tap/long-press, so it works in both the large-title and inline states and is
-// not blocked by SwiftUI/UIKit navigation-bar wrappers.
-- (void)lgAttachHostTitleGestures:(BOOL)attach {
-    if (!attach) {
-        [self lgDetachHostTitleGestures];
-        return;
-    }
-    UILabel *label = self.lgHostTitleLabel;
-    if (![self lgTitleLabelOnScreen:label]) {
-        label = [self lgNativeLargeTitle];
-        if (![self lgTitleLabelOnScreen:label]) label = [self lgNativeInlineTitle];
-        if (![self lgTitleLabelOnScreen:label]) {
-            [self lgDetachHostTitleGestures];
-            [self lgLogTitleDiag];
-            return;
-        }
-        UILabel *old = self.lgHostTitleLabel;
-        if (old && old != label) {
-            old.userInteractionEnabled = self.lgHostTitleWasInteractive;
-            old.accessibilityTraits = self.lgHostTitleOldTraits;
-            old.accessibilityHint = self.lgHostTitleOldHint;
-        }
-        self.lgHostTitleLabel = label;
-        self.lgHostTitleWasInteractive = label.userInteractionEnabled;
-        self.lgHostTitleOldTraits = label.accessibilityTraits;
-        self.lgHostTitleOldHint = label.accessibilityHint;
-        label.userInteractionEnabled = YES;
-        label.accessibilityTraits = self.lgHostTitleOldTraits | UIAccessibilityTraitButton;
-        label.accessibilityHint = @"点按切回宫格布局，长按打开网格设置";
-    }
-    UIWindow *window = label.window;
-    if (!window) return;
-    if (!self.lgTitleHitView) {
-        UIView *hit = [UIView new];
-        hit.backgroundColor = UIColor.clearColor;
-        hit.accessibilityElementsHidden = YES;
-        self.lgTitleHitView = hit;
-        self.lgHostTitleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(lgHostTitleTapped:)];
-        self.lgHostTitleTap.delegate = self;
-        [hit addGestureRecognizer:self.lgHostTitleTap];
-        self.lgHostTitlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
-        self.lgHostTitlePress.minimumPressDuration = 0.45;
-        self.lgHostTitlePress.delegate = self;
-        [hit addGestureRecognizer:self.lgHostTitlePress];
-    }
-    CGRect rect = [label convertRect:label.bounds toView:window];
-    self.lgTitleHitView.frame = CGRectInset(rect, -6, -6);
-    if (self.lgTitleHitView.superview != window) [window addSubview:self.lgTitleHitView];
-    [window bringSubviewToFront:self.lgTitleHitView];
-    self.lastTitleDiag = 0;
-}
-
-// Throttled diagnostic for the "tap does nothing after scrolling" case: while
-// native mode is up but no title label could be attached, record the labels that
-// sit in the top strip (text, font size, alpha, y, class) so the exported log
-// explains which view iOS is showing there.
-- (void)lgLogTitleDiag {
-    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (now - self.lastTitleDiag < 3.0) return;
-    self.lastTitleDiag = now;
-    UIWindow *window = self.view.window;
-    NSMutableString *out = [NSMutableString new];
-    if (window && out.length < 400) {
-        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
-        NSUInteger visited = 0;
-        while (stack.count && visited < 900 && out.length < 400) {
-            UIView *v = stack.lastObject;
-            [stack removeLastObject];
-            visited++;
-            if ([v isKindOfClass:UILabel.class] && ![v isDescendantOfView:self.view]) {
-                UILabel *l = (UILabel *)v;
-                if (l.text.length && l.window && !l.hidden && l.alpha > 0.05) {
-                    CGRect r = [l convertRect:l.bounds toView:l.window];
-                    if (CGRectGetMinY(r) < 160 && CGRectGetWidth(r) < 260) {
-                        [out appendFormat:@"[%@ %.0fpt a=%.2f y=%.0f %@]", l.text,
-                            l.font.pointSize, l.alpha, CGRectGetMinY(r), NSStringFromClass(l.class)];
-                    }
-                }
-            }
-            if (v.subviews.count) [stack addObjectsFromArray:v.subviews];
-        }
-    }
-    LGLog([NSString stringWithFormat:@"Title probe: no tappable label (native=%d) %@", self.nativeMode, out]);
-}
-// Tap and long press are allowed to recognize simultaneously so a single tap
-// switches immediately instead of waiting for the 0.45s long-press timeout.
-// The timestamp guard discards the tap that fires on lift after a real long press.
-- (void)lgHostTitleTapped:(UITapGestureRecognizer *)gesture {
-    if (CFAbsoluteTimeGetCurrent() - self.lastHostTitleLongPress < 0.6) return;
-    [self toggleMode];
-}
-- (void)lgDetachHostTitleGestures {
-    [self.lgTitleHitView removeFromSuperview];
-    self.lgTitleHitView = nil;
-    UILabel *label = self.lgHostTitleLabel;
-    if (label) {
-        label.userInteractionEnabled = self.lgHostTitleWasInteractive;
-        label.accessibilityTraits = self.lgHostTitleOldTraits;
-        label.accessibilityHint = self.lgHostTitleOldHint;
-    }
-    self.lgHostTitleLabel = nil;
-    self.lgHostTitleTap = nil;
-    self.lgHostTitlePress = nil;
-    self.lgHostTitleOldHint = nil;
-}
-- (void)toggleMode {
-    if (self.nativeMode) [self showGrid]; else [self showNative];
-}
 - (void)handleSwitchLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
-    self.lastHostTitleLongPress = CFAbsoluteTimeGetCurrent();
     LGTactile(self.view, 0.65, 0.40);
     [self showSettings];
 }
@@ -2403,8 +2224,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     // Restore the host inline title before attaching gestures (hidden labels are
     // not eligible), hide it again when the grid takes over.
     [self lgSuppressHostInlineTitle:!self.nativeMode];
-    if (self.nativeMode && self.onAppsTab) [self lgAttachHostTitleGestures:YES];
-    else [self lgAttachHostTitleGestures:NO];
     [self lgSuppressNativeSearch:!self.nativeMode];
     [self lgUpdateTitleCollapse];
     LGSessionNativeMode = self.nativeMode;
@@ -2421,22 +2240,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.presentedViewController.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     [self lgUpdateEdgeFades];
     [self syncIconAppearance];
-    // Appearance changes make SwiftUI recreate the host's large title label.
-    // Drop the gestures from the old label and re-attach to the new one right
-    // away instead of relying on the next polling tick.
-    self.lastNativeTitleProbe = 0;
-    self.cachedNativeTitleFrame = CGRectNull;
-    [self lgDetachHostTitleGestures];
-    [self lgAttachHostTitleGestures:self.nativeMode && self.onAppsTab];
-}
-- (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; }
-- (void)showGrid {
-    self.nativeMode = NO;
-    self.loggedLayout = NO;
-    self.lastNativeTitleProbe = 0;
-    [self applyMode];
-    [self refresh];
-    [self lgUpdateTitleCollapse];
 }
 - (void)refresh {
     [self.failedIcons removeAllObjects];
@@ -3725,7 +3528,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [self.dragTimer invalidate];
     if (self.inactiveObserver) [NSNotificationCenter.defaultCenter removeObserver:self.inactiveObserver];
     [self lgStopAppDirectoryWatch];
-    [self lgDetachHostTitleGestures];
     [self lgSuppressNativeSearch:NO];
     [self lgSuppressHostInlineTitle:NO];
 }
@@ -3898,11 +3700,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     return YES;
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    // Allow the host title's tap to fire without waiting for the long press to fail.
-    return (gestureRecognizer == self.lgHostTitleTap || otherGestureRecognizer == self.lgHostTitleTap ||
-            gestureRecognizer == self.lgHostTitlePress || otherGestureRecognizer == self.lgHostTitlePress);
-}
 
 - (void)showSettings {
     if (self.presentedViewController) return;
@@ -3996,15 +3793,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     [self syncIconAppearance];
-    // Host dark-mode toggle rebuilds the SwiftUI title label. Re-attach our
-    // gestures immediately so tapping "App" never goes dead after the switch.
-    if (previousTraitCollection &&
-        [previousTraitCollection hasDifferentColorAppearanceComparedToTraitCollection:self.traitCollection]) {
-        self.lastNativeTitleProbe = 0;
-        self.cachedNativeTitleFrame = CGRectNull;
-        [self lgDetachHostTitleGestures];
-        [self lgAttachHostTitleGestures:self.nativeMode && self.onAppsTab];
-    }
 }
 @end
 
@@ -4441,7 +4229,11 @@ __attribute__((constructor)) static void LGInitialize(void) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+    self.lgPrimaryLabels = [NSMutableArray new];
+    self.lgSecondaryLabels = [NSMutableArray new];
+    self.lgCards = [NSMutableArray new];
+    self.lgSeparators = [NSMutableArray new];
+    self.view.opaque = YES;
 
     UIScrollView *scroll = [UIScrollView new];
     scroll.alwaysBounceVertical = YES;
@@ -4473,14 +4265,15 @@ __attribute__((constructor)) static void LGInitialize(void) {
     UILabel *summary = [UILabel new];
     summary.text = self.summary;
     summary.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    summary.textColor = UIColor.secondaryLabelColor;
     summary.numberOfLines = 0;
     summary.adjustsFontForContentSizeCategory = YES;
+    [self lgRegisterLabel:summary secondary:YES];
     [root addArrangedSubview:summary];
     [root setCustomSpacing:6 afterView:summary];
 
     if (self.nativeMode) {
         [self buildNativeBranchInRoot:root];
+        [self lgApplyColors];
         return;
     }
 
@@ -4493,6 +4286,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
 
     self.iconScaleLabel = [UILabel new];
     self.iconScaleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    [self lgRegisterLabel:self.iconScaleLabel secondary:NO];
     UISlider *size = [UISlider new];
     size.minimumValue = 0.75;
     size.maximumValue = 1.25;
@@ -4505,6 +4299,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
     UILabel *appearanceTitle = [UILabel new];
     appearanceTitle.text = @"外观";
     appearanceTitle.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    [self lgRegisterLabel:appearanceTitle secondary:NO];
     UISegmentedControl *appearance = [[UISegmentedControl alloc] initWithItems:@[@"跟随系统", @"保留白天", @"保留夜间"]];
     appearance.selectedSegmentIndex = self.appearance;
     appearance.accessibilityLabel = @"外观";
@@ -4535,9 +4330,9 @@ __attribute__((constructor)) static void LGInitialize(void) {
     }
     [root addArrangedSubview:[self cardWithRows:backgroundRows]];
     [root setCustomSpacing:6 afterView:root.arrangedSubviews.lastObject];
-    // Everything below the default-background row (haptic test, log export,
-    // mode switch) is intentionally removed. The user toggles layouts by
-    // tapping the "App" title directly.
+    // No switch button here: this build always opens in the grid, and the
+    // native/grid toggle now belongs to the side switcher (integrated later).
+    [self lgApplyColors];
 }
 
 // Native mode: no grid options and no mode-switch button (the user toggles
@@ -4546,9 +4341,9 @@ __attribute__((constructor)) static void LGInitialize(void) {
     UILabel *hint = [UILabel new];
     hint.text = @"当前显示的是原生列表。宫格布局的设置项等切回宫格后再调整。";
     hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    hint.textColor = UIColor.secondaryLabelColor;
     hint.numberOfLines = 0;
     hint.adjustsFontForContentSizeCategory = YES;
+    [self lgRegisterLabel:hint secondary:YES];
     [root addArrangedSubview:hint];
 }
 
@@ -4559,6 +4354,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
     title.text = self.nativeMode ? @"布局" : @"网格设置";
     title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
     title.adjustsFontForContentSizeCategory = YES;
+    [self lgRegisterLabel:title secondary:NO];
     [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
 
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[title, [UIView new]]];
@@ -4578,6 +4374,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
     label.text = title;
     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     label.adjustsFontForContentSizeCategory = YES;
+    [self lgRegisterLabel:label secondary:NO];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     control.translatesAutoresizingMaskIntoConstraints = NO;
     [row addSubview:label];
@@ -4602,7 +4399,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
     stack.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIView *card = [UIView new];
-    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    [self.lgCards addObject:card];
     card.layer.cornerRadius = 14;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     [card addSubview:stack];
@@ -4640,12 +4437,60 @@ __attribute__((constructor)) static void LGInitialize(void) {
 - (void)appearanceChanged:(UISegmentedControl *)control {
     self.appearance = control.selectedSegmentIndex;
     self.overrideUserInterfaceStyle = self.appearance;
+    [self lgApplyColors];
     if (self.handler) self.handler(LGSheetActionAppearance, self.appearance);
+}
+
+// Explicit, opaque colors so the sheet never depends on the host's glass
+// material: in light mode white labelColor over a pale translucent sheet was
+// unreadable. Colors follow the sheet's own resolved appearance.
+- (BOOL)lgIsDark {
+    if (self.overrideUserInterfaceStyle == UIUserInterfaceStyleDark) return YES;
+    if (self.overrideUserInterfaceStyle == UIUserInterfaceStyleLight) return NO;
+    return self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+}
+- (UIColor *)lgSheetTextColor {
+    return [self lgIsDark] ? [UIColor colorWithWhite:0.98 alpha:1.0] : [UIColor colorWithWhite:0.07 alpha:1.0];
+}
+- (UIColor *)lgSheetSecondaryTextColor {
+    return [self lgIsDark] ? [UIColor colorWithWhite:0.72 alpha:1.0] : [UIColor colorWithWhite:0.34 alpha:1.0];
+}
+- (UIColor *)lgSheetPageColor {
+    return [self lgIsDark]
+        ? [UIColor colorWithRed:0.106 green:0.106 blue:0.118 alpha:1.0]
+        : [UIColor colorWithRed:0.949 green:0.949 blue:0.969 alpha:1.0];
+}
+- (UIColor *)lgSheetCardColor {
+    return [self lgIsDark]
+        ? [UIColor colorWithRed:0.173 green:0.173 blue:0.188 alpha:1.0]
+        : [UIColor whiteColor];
+}
+- (UIColor *)lgSheetSeparatorColor {
+    return [self lgIsDark] ? [UIColor colorWithWhite:1.0 alpha:0.14] : [UIColor colorWithWhite:0.0 alpha:0.12];
+}
+- (void)lgRegisterLabel:(UILabel *)label secondary:(BOOL)secondary {
+    [(secondary ? self.lgSecondaryLabels : self.lgPrimaryLabels) addObject:label];
+    label.textColor = secondary ? [self lgSheetSecondaryTextColor] : [self lgSheetTextColor];
+}
+- (void)lgApplyColors {
+    self.view.opaque = YES;
+    self.view.backgroundColor = [self lgSheetPageColor];
+    for (UILabel *label in self.lgPrimaryLabels) label.textColor = [self lgSheetTextColor];
+    for (UILabel *label in self.lgSecondaryLabels) label.textColor = [self lgSheetSecondaryTextColor];
+    for (UIView *card in self.lgCards) card.backgroundColor = [self lgSheetCardColor];
+    for (UIView *line in self.lgSeparators) line.backgroundColor = [self lgSheetSeparatorColor];
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (previousTraitCollection &&
+        [previousTraitCollection hasDifferentColorAppearanceComparedToTraitCollection:self.traitCollection]) {
+        [self lgApplyColors];
+    }
 }
 
 - (UIView *)separator {
     UIView *line = [UIView new];
-    line.backgroundColor = UIColor.separatorColor;
+    [self.lgSeparators addObject:line];
     [line.heightAnchor constraintEqualToConstant:0.5].active = YES;
     return line;
 }
