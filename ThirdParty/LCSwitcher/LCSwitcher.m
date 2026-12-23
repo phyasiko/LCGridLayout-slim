@@ -2142,47 +2142,39 @@ static void LCApplyScreenScaleNow(void) {
     if (running && !running.boolValue) return;
     CGFloat tx = [gesture translationInView:card.superview].x;
     CGFloat width = MAX(1.0, card.bounds.size.width);
-    switch (gesture.state) {
-        case UIGestureRecognizerStateBegan:
-            if (self.onUserInteraction) self.onUserInteraction();
-            break;
-        case UIGestureRecognizerStateChanged: {
-            CGFloat offset = MIN(0.0, tx);
-            card.transform = CGAffineTransformMakeTranslation(offset, 0.0);
-            card.alpha = MAX(0.25, 1.0 + offset / width * 0.9);
-            break;
-        }
-        case UIGestureRecognizerStateEnded: {
-            CGFloat velocity = [gesture velocityInView:card.superview].x;
-            BOOL passed = (tx < -width * 0.38) || (velocity < -700.0);
-            if (passed) {
-                LCSwitcherAppInfo *app = objc_getAssociatedObject(card, "LCAppInfoObject");
-                UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-                [feedback impactOccurred];
-                [UIView animateWithDuration:0.20 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
-                    card.transform = CGAffineTransformMakeTranslation(-width - 24.0, 0.0);
-                    card.alpha = 0.0;
-                } completion:^(__unused BOOL finished) {
-                    [card removeFromSuperview];
-                    if (app && self.onSwipeCloseApp) self.onSwipeCloseApp(app);
-                }];
-            } else {
-                [UIView animateWithDuration:0.26 delay:0.0 usingSpringWithDamping:0.72 initialSpringVelocity:0.5 options:UIViewAnimationOptionAllowUserInteraction animations:^{
-                    card.transform = CGAffineTransformIdentity;
-                    card.alpha = 1.0;
-                } completion:nil];
-            }
-            break;
-        }
-        case UIGestureRecognizerStateCancelled:
-        case UIGestureRecognizerStateFailed:
-            [UIView animateWithDuration:0.22 animations:^{
+    UIGestureRecognizerState state = gesture.state;
+    if (state == UIGestureRecognizerStateBegan) {
+        if (self.onUserInteraction) self.onUserInteraction();
+    } else if (state == UIGestureRecognizerStateChanged) {
+        CGFloat offset = MIN(0.0, tx);
+        card.transform = CGAffineTransformMakeTranslation(offset, 0.0);
+        card.alpha = MAX(0.25, 1.0 + offset / width * 0.9);
+    } else if (state == UIGestureRecognizerStateEnded) {
+        CGFloat velocity = [gesture velocityInView:card.superview].x;
+        BOOL passed = (tx < -width * 0.38) || (velocity < -700.0);
+        if (passed) {
+            LCSwitcherAppInfo *app = objc_getAssociatedObject(card, "LCAppInfoObject");
+            UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+            [feedback impactOccurred];
+            [UIView animateWithDuration:0.20 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+                card.transform = CGAffineTransformMakeTranslation(-width - 24.0, 0.0);
+                card.alpha = 0.0;
+            } completion:^(BOOL finished) {
+                (void)finished;
+                [card removeFromSuperview];
+                if (app && self.onSwipeCloseApp) self.onSwipeCloseApp(app);
+            }];
+        } else {
+            [UIView animateWithDuration:0.26 delay:0.0 usingSpringWithDamping:0.72 initialSpringVelocity:0.5 options:UIViewAnimationOptionAllowUserInteraction animations:^{
                 card.transform = CGAffineTransformIdentity;
                 card.alpha = 1.0;
-            }];
-            break;
-        default:
-            break;
+            } completion:nil];
+        }
+    } else if (state == UIGestureRecognizerStateCancelled || state == UIGestureRecognizerStateFailed) {
+        [UIView animateWithDuration:0.22 animations:^{
+            card.transform = CGAffineTransformIdentity;
+            card.alpha = 1.0;
+        }];
     }
 }
 
