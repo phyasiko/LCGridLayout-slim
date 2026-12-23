@@ -317,7 +317,7 @@ static NSDictionary<NSString *, NSDate *> *LGAppDirSnapshot(void) {
                                     includingPropertiesForKeys:@[NSURLContentModificationDateKey]
                                                        options:NSDirectoryEnumerationSkipsHiddenFiles error:nil];
         for (NSURL *url in items) {
-            if (![url.pathExtension.lowerCaseString isEqualToString:@"app"]) continue;
+            if (![url.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
             NSDate *mtime = nil;
             [url getResourceValue:&mtime forKey:NSURLContentModificationDateKey error:nil];
             out[url.path] = mtime ?: NSDate.distantPast;
@@ -1578,13 +1578,13 @@ static BOOL LGRunHostBannerUninstall(UIViewController *banner) {
         id provider = LGBlockIvar(configuration, @[@"_actionProvider", @"actionProvider"]);
         if (!provider) provider = LGFirstBlockIvar(configuration);
         if (!provider) return NO;
-        id (^menuProvider)(NSArray *) = (__bridge id (^)(NSArray *))provider;
+        id (^menuProvider)(NSArray *) = (id (^)(NSArray *))provider;
         id menu = menuProvider(@[]);
         UIAction *action = LGFindDestructiveAction(menu);
         if (!action) return NO;
         id handler = LGBlockIvar(action, @[@"_handler", @"handler"]);
         if (!handler) return NO;
-        void (^actionHandler)(UIAction *) = (__bridge void (^)(UIAction *))handler;
+        void (^actionHandler)(UIAction *) = (void (^)(UIAction *))handler;
         actionHandler(action);
         return YES;
     } @catch (NSException *exception) {
@@ -3722,10 +3722,16 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
         [weakSelf resetCustomization:@"icon" forEntry:entry];
     }]];
     if (!entry.shared) {
-        [items addObject:[UIAction actionWithTitle:@"卸载" image:[UIImage systemImageNamed:@"trash"] identifier:nil
-                                       attributes:UIMenuElementAttributesDestructive handler:^(UIAction *action) {
+        UIAction *uninstall = [UIAction actionWithTitle:@"卸载" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(UIAction *action) {
             [weakSelf lgUninstallEntry:entry];
-        }]];
+        }];
+        // UIAction 没有带 attributes 的构造器（那是 UIButton.Configuration 的 API），
+        // 破坏性样式要建好后再写 attributes 属性，这样菜单里仍是红色。
+        SEL setAttrs = NSSelectorFromString(@"setAttributes:");
+        if ([uninstall respondsToSelector:setAttrs]) {
+            ((void (*)(id, SEL, UIMenuElementAttributes))objc_msgSend)(uninstall, setAttrs, UIMenuElementAttributesDestructive);
+        }
+        [items addObject:uninstall];
     }
     return [UIMenu menuWithTitle:entry.name ?: entry.folder ?: @"" children:items];
 }
