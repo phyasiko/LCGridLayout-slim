@@ -118,35 +118,49 @@ static void LGLog(NSString *message) {
 }
 // Start the Core Haptics engine ahead of the first long press so interactive
 // pulses are synchronous and feel immediate. No pulse is played here.
+// Called on the main thread when the user starts interacting (first long press).
+// Deliberately NOT called from loadView: creating and starting a Core Haptics
+// engine inside the first layout pass of a cold launch (while the app is still
+// inactive and the scene is being restored) is unnecessary early hardware work;
+// it is done here, once the app is active and a gesture actually needs it.
+// Failures are swallowed: haptics must never be able to break the UI.
 - (void)warmUp {
     if (self.engine || self.starting) return;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     if (!CHHapticEngine.capabilitiesForHardware.supportsHaptics) return;
-    NSError *error = nil;
-    self.engine = [[CHHapticEngine alloc] initAndReturnError:&error];
-    if (!self.engine) return;
-    self.engine.playsHapticsOnly = YES;
-    self.engine.autoShutdownEnabled = YES;
-    __weak typeof(self) weakSelf = self;
-    self.engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            weakSelf.ready = NO;
-        });
-    };
-    self.engine.resetHandler = ^{
-        dispatch_async(dispatch_get_main_queue(), ^{
-            weakSelf.ready = NO;
-            weakSelf.player = nil;
-        });
-    };
-    self.starting = YES;
-    [self.engine startWithCompletionHandler:^(NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LGHaptics *strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf.starting = NO;
-            strongSelf.ready = (error == nil);
-        });
-    }];
+    @try {
+        NSError *error = nil;
+        CHHapticEngine *engine = [[CHHapticEngine alloc] initAndReturnError:&error];
+        if (!engine) { LGLog(@"Haptics engine unavailable"); return; }
+        self.engine = engine;
+        engine.playsHapticsOnly = YES;
+        engine.autoShutdownEnabled = YES;
+        __weak typeof(self) weakSelf = self;
+        engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.ready = NO;
+            });
+        };
+        engine.resetHandler = ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.ready = NO;
+                weakSelf.player = nil;
+            });
+        };
+        self.starting = YES;
+        [engine startWithCompletionHandler:^(NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LGHaptics *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.starting = NO;
+                strongSelf.ready = (error == nil);
+            });
+        }];
+    } @catch (__unused NSException *exception) {
+        self.engine = nil;
+        self.starting = NO;
+        self.ready = NO;
+    }
 }
 // Apple HIG uses a light tick when a long press is recognized, medium on lift /
 // menu presentation, and a soft tick on drop. Use short, layered Core Haptics
@@ -1846,7 +1860,7 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
     [self.spacesPager addGestureRecognizer:self.longPress];
     // Warm the haptics engine ahead of the first long press so interactive
     // pulses are synchronous instead of losing the first tick to async start.
-    [LGHaptics.shared warmUp];
+    // Deferred off loadView (see warmUp) until the app is active.
     __weak typeof(self) weakSelf = self;
     self.inactiveObserver = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
         [weakSelf finishSpaceDragCancelled:YES];
@@ -3576,6 +3590,7 @@ static UIViewController *LGScrollHostListToBanner(NSString *bundleId) {
             self.menuShown = NO;
             // Light tick on recognition; the system context menu supplies the
             // lift animation and the stronger pulse when it opens.
+            [LGHaptics.shared warmUp];
             LGTactile(self.view, 0.35, 0.30);
             LGCell *cell = (LGCell *)[self.collection cellForItemAtIndexPath:indexPath];
             [cell lgSetPressed:YES];
