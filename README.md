@@ -2,7 +2,7 @@
 
 > 基于 [vaeann/LCGridLayout](https://github.com/vaeann/LCGridLayout) 的 `v0.0.2-beta02`（`c13f20e`）继续开发；原始项目为 [Kan9e/LCGridLayout](https://github.com/Kan9e/LCGridLayout)。保留两者署名，按 **AGPL-3.0** 分发，见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
-当前版本 **0.0.6**。安装文件与对应源码见 [GitHub Releases](https://github.com/Kan9e/LCGridLayout/releases/tag/v0.0.6)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
+当前版本 **0.0.7**。安装文件与对应源码见 [GitHub Releases](https://github.com/Kan9e/LCGridLayout/releases/tag/v0.0.6)。插件用于 LiveContainer 3.8.0+、iOS 15+、arm64；版本门禁通过不等于所有宿主版本均已验证。
 
 ## 本次改动（本地精简版）
 
@@ -50,7 +50,7 @@ python3 scripts/test_icon_cache.py   # 真实 PNG 缓存及提取的显示/生�
 bash scripts/build.sh
 ```
 
-必须看到 **BUILD VERIFIED**。输出 `dist/LCGridLayout_v0.0.6.dylib`，日志在 `logs/build.log`。只使用系统框架，默认 ad hoc 签名。
+必须看到 **BUILD VERIFIED**。输出 `dist/LCGridLayout_v0.0.7.dylib`，日志在 `logs/build.log`。只使用系统框架，默认 ad hoc 签名。
 
 设备上先移除旧的 `LCGridLayout*`，再导入全局 Tweaks，使用 LC 当前证书重签，开启 Load Tweaks to LiveContainer Itself，完全退出重开。详见 [安装说明](docs/INSTALL.md)。
 

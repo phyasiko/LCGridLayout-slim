@@ -1,4 +1,4 @@
-# LCGridLayout 0.0.6 安装与使用
+# LCGridLayout 0.0.7 安装与使用
 
 本版本基于 vaeann v0.0.2-beta02，安装文件和 SHA-256 见 [GitHub Release](https://github.com/Kan9e/LCGridLayout/releases/tag/v0.0.6)。
 
@@ -6,7 +6,7 @@
 
 1. 确认 LiveContainer 版本 >= 3.8.0、iOS >= 15、arm64，并已导入用于模块签名的证书。
 2. 在全局 Tweaks 根目录移除旧的 `LCGridLayout*`，只保留一个版本。
-3. 导入 `dist/LCGridLayout_v0.0.6.dylib`，在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
+3. 导入 `dist/LCGridLayout_v0.0.7.dylib`，在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
 4. 开启 Settings → Developer Settings → Load Tweaks to LiveContainer Itself。若开发设置未显示，按宿主操作连点版本号开启。
 5. 完全退出 LC，再打开，默认应进入网格。旧版本保存的原生模式不再恢复。
 
@@ -45,7 +45,7 @@
 
 ## 排错与回退
 
-先在长按右下角按钮的设置里导出日志，核对文件名为 `LCGridLayout_v0.0.6.dylib`。无网格时从设备容器获取 `Library/Logs/LCGridLayout.log`。
+先在长按右下角按钮的设置里导出日志，核对文件名为 `LCGridLayout_v0.0.7.dylib`。无网格时从设备容器获取 `Library/Logs/LCGridLayout.log`。
 
 振动排查：保持 LC 前台，依次点「测试短震」「系统触感」，记录哪一个有实际触感，然后当次导出日志（重启会清空上一会话日志）。日志 `Haptics supportsHaptics` 是当前进程能力报告，`init/start/player failed` 带错误域/代码，`engine stopped` 是中断原因。`request accepted/sent` 仅表示请求提交，不能当作真实振动通过。
 

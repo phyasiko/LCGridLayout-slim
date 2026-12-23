@@ -1,4 +1,4 @@
-# LCGridLayout 0.0.6 开发说明
+# LCGridLayout 0.0.7 开发说明
 
 当前基于 vaeann `c13f20e` / `v0.0.2-beta02`。历史方案与改动记录见 [FORK.md](FORK.md)。
 
