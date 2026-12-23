@@ -2904,7 +2904,7 @@ static void LCPresentBeadSettingsSheet(void) {
     self.drawerView.onToggleLayoutMode = ^{
         UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [feedback impactOccurred];
-        [weakSelf toggleGridLayoutMode];
+        [[LCSwitcher sharedManager] toggleGridLayoutMode];
     };
     self.drawerView.onLongPressLayout = ^{
         UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
@@ -3525,6 +3525,15 @@ static void LCPresentBeadSettingsSheet(void) {
 
 @end
 
+// MARK: - LCSwitcher 核心中枢实现
+
+@interface LCSwitcher ()
+@property (nonatomic, strong, nullable) LCSwitcherOverlayWindow *overlayWindow;
+@property (nonatomic, strong, nullable) LCSwitcherPassthroughView *hostOverlayView;
+@property (nonatomic, strong) LCSwitcherOverlayController *overlayController;
+@property (nonatomic, assign) BOOL isSetup;
+@end
+
 // MARK: - 宿主多任务窗口（原生 LiveContainer 3.8.x）
 
 // 原生 LiveContainer 把 DecoratedAppSceneViewController 的视图挂在
@@ -3624,15 +3633,6 @@ static void LCGridCloseDecoratedWindow(UIViewController *vc) {
     }];
 }
 
-// MARK: - LCSwitcher 核心中枢实现
-
-@interface LCSwitcher ()
-@property (nonatomic, strong, nullable) LCSwitcherOverlayWindow *overlayWindow;
-@property (nonatomic, strong, nullable) LCSwitcherPassthroughView *hostOverlayView;
-@property (nonatomic, strong) LCSwitcherOverlayController *overlayController;
-@property (nonatomic, assign) BOOL isSetup;
-@end
-
 @implementation LCSwitcher
 
 + (instancetype)sharedManager {
@@ -3656,10 +3656,10 @@ static void LCGridCloseDecoratedWindow(UIViewController *vc) {
 
 - (void)toggleGridLayoutMode {
     LCSetGridLayoutModeActive(!LCGridLayoutModeActive());
-    [self.drawerView setGridModeActive:LCGridLayoutModeActive()];
+    [self.overlayController.drawerView setGridModeActive:LCGridLayoutModeActive()];
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf.drawerView setGridModeActive:LCGridLayoutModeActive()];
+        [weakSelf.overlayController.drawerView setGridModeActive:LCGridLayoutModeActive()];
     });
 }
 

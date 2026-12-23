@@ -71,6 +71,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 判断当前进程是否正处于 LiveContainer 沙盒客态运行环境
 + (BOOL)isContainerGuestRunning;
 
+/// 当前是否处于网格桌面（非原生列表）
++ (BOOL)isGridLayoutModeActive;
+
+/// 在网格桌面与原生列表之间切换
+- (void)toggleGridLayoutMode;
+
 @end
 
 NS_ASSUME_NONNULL_END
