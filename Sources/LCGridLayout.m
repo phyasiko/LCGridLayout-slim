@@ -23,6 +23,8 @@ static NSString *LGSessionSpaceID;
 static NSString *const LGIconScale = @"LCGridLayout.iconScale";
 static NSString *const LGAppearance = @"LCGridLayout.appearance";
 static NSString *const LGCustomizations = @"LCGridLayout.customizations";
+static NSString *const LGTitleX = @"LCGridLayout.titleX";
+static NSString *const LGTitleFont = @"LCGridLayout.titleFont";
 static CFTimeInterval LGStartTime;
 // Mode is shared by rebuilt overlays, but never restored across process launches.
 static BOOL LGSessionNativeMode = NO;
@@ -794,6 +796,24 @@ static void LGTrimRenderedIcons(NSURL *directory, NSUInteger maxFiles, unsigned 
 }
 @end
 
+// LiveContainer 3.8.x can show its own search field in the navigation area.
+// The grid has no search bar of its own any more; the host's field (and its
+// translucent glass capsule) used to draw over the grid, so it is hidden while
+// the grid is up and restored when the native list is shown again.
+static BOOL LGIsSearchField(UIView *view) {
+    if ([view isKindOfClass:UISearchBar.class]) return YES;
+    NSString *name = NSStringFromClass(view.class);
+    return [name containsString:@"SearchField"] || [name containsString:@"SearchBar"];
+}
+static void LGCollectSearchBars(UIView *view, UIView *skip, NSMutableArray<UIView *> *result) {
+    if (!view || view == skip) return;
+    if (LGIsSearchField(view) && view.window) {
+        [result addObject:view];
+        return;
+    }
+    for (UIView *sub in view.subviews) LGCollectSearchBars(sub, skip, result);
+}
+
 @interface LGPassView : UIView
 @end
 @implementation LGPassView
@@ -1067,6 +1087,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) UIUserInterfaceStyle appearance;
 @property(nonatomic, strong) UILabel *iconScaleLabel;
 @property(nonatomic, strong) UILabel *hapticStatus;
+@property(nonatomic, strong) UIView *outsideDismiss;
 // Native list mode shows a trimmed sheet: grid settings are meaningless while the
 // grid is not on screen, only the switch back matters.
 @property(nonatomic) BOOL nativeMode;
@@ -1108,9 +1129,18 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) CFTimeInterval lastDragTick;
 @property(nonatomic, strong) id inactiveObserver;
 @property(nonatomic) CFTimeInterval lastRunningCheck;
-// Single floating entry point. Tap toggles grid / native list, long press opens the
-// settings sheet — one control, two gestures, both modes.
-@property(nonatomic, strong) UIButton *switchButton;
+// Single entry point now lives on the "App" large title: tap toggles grid /
+// native list, long press opens the settings sheet. On the grid page the
+// gestures sit on our own titleLabel; in native mode they are attached to the
+// host's large-title label and removed again when leaving the Apps tab.
+@property(nonatomic, strong) UITapGestureRecognizer *titleTap;
+@property(nonatomic, strong) UILongPressGestureRecognizer *titlePress;
+@property(nonatomic, weak) UILabel *lgHostTitleLabel;
+@property(nonatomic, strong) UITapGestureRecognizer *lgHostTitleTap;
+@property(nonatomic, strong) UILongPressGestureRecognizer *lgHostTitlePress;
+@property(nonatomic) BOOL lgHostTitleWasInteractive;
+@property(nonatomic) UIAccessibilityTraits lgHostTitleOldTraits;
+@property(nonatomic, copy) NSString *lgHostTitleOldHint;
 @property(nonatomic, strong) NSArray<LGEntry *> *entries;
 @property(nonatomic, strong) NSMutableSet<NSString *> *failedIcons;
 @property(nonatomic, copy) NSString *lastIconContext;
@@ -1132,10 +1162,23 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *iconQueue;
 @property(nonatomic) BOOL iconDrainScheduled;
 @property(nonatomic, strong) LGEntry *iconPickerEntry;
+// Large title at the top-left, like the native Apps page. Kept as a close to
+// the host's own large title as possible: font/position are probed from it once
+// and the result is remembered so the first frame already matches.
+@property(nonatomic, strong) UILabel *titleLabel;
+@property(nonatomic) CFTimeInterval lastNativeTitleProbe;
+@property(nonatomic) CGRect cachedNativeTitleFrame;
+@property(nonatomic, strong) UIFont *cachedNativeTitleFont;
+// Host search UI hidden while the grid is up, restored on exit.
+@property(nonatomic, strong) NSHashTable<UIView *> *suppressedSearchViews;
+@property(nonatomic) CFTimeInterval lastSuppressTime;
 // Host views/gestures frozen while the grid covers the page, restored on exit.
 @property(nonatomic, strong) NSHashTable<UIView *> *hostDisabledViews;
 @property(nonatomic, strong) NSHashTable<UIGestureRecognizer *> *hostDisabledGestures;
 @property(nonatomic, strong) NSHashTable<UIScrollView *> *hostFrozenScrollViews;
+- (void)lgSuppressNativeSearch:(BOOL)suppress;
+- (UILabel *)lgNativeLargeTitle;
+- (CGRect)lgNativeTitleFrame;
 - (CGFloat)lgTopInset;
 - (void)lgSyncLayout;
 - (void)scheduleNextIcon;
@@ -1163,7 +1206,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)lgRefreshRunningBadges;
 - (void)lgCloseEntry:(LGEntry *)entry;
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe;
-- (void)lgUpdateSwitchButton;
+- (void)lgAttachHostTitleGestures:(BOOL)attach;
+- (void)lgDetachHostTitleGestures;
+- (UILabel *)lgNativeInlineTitle;
+- (BOOL)lgTitleLabelOnScreen:(UILabel *)label;
 - (void)toggleMode;
 - (void)refresh;
 - (void)lgFreezeHostContent:(BOOL)freeze;
@@ -1177,6 +1223,37 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @end
 
 @implementation LGGridController
+
+// The host's own search field lives in the navigation area. While the grid is
+// up it is hidden (and interaction disabled) so the translucent field and its
+// glass capsule cannot overlay the icons; the native state is restored in
+// native mode.
+- (void)lgSuppressNativeSearch:(BOOL)suppress {
+    if (suppress) {
+        UIWindow *window = self.view.window;
+        if (!window) return;
+        NSMutableArray<UIView *> *bars = [NSMutableArray new];
+        LGCollectSearchBars(window.rootViewController.view, self.view, bars);
+        BOOL changed = NO;
+        for (UIView *bar in bars) {
+            if (bar.hidden && !bar.userInteractionEnabled) continue;
+            [self.suppressedSearchViews addObject:bar];
+            bar.hidden = YES;
+            bar.userInteractionEnabled = NO;
+            changed = YES;
+        }
+        if (changed) [self.view setNeedsLayout];
+    } else {
+        BOOL changed = self.suppressedSearchViews.count > 0;
+        for (UIView *bar in self.suppressedSearchViews.allObjects) {
+            bar.hidden = NO;
+            bar.userInteractionEnabled = YES;
+        }
+        [self.suppressedSearchViews removeAllObjects];
+        if (changed) [self.view setNeedsLayout];
+    }
+}
+
 - (void)loadView {
     self.view = [LGPassView new];
     self.overrideUserInterfaceStyle = LGPreferredAppearance();
@@ -1185,6 +1262,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.pendingIcons = [NSMutableSet new];
     self.iconQueue = [NSMutableArray new];
     self.entries = @[];
+    self.suppressedSearchViews = [NSHashTable weakObjectsHashTable];
     self.hostDisabledViews = [NSHashTable weakObjectsHashTable];
     self.hostDisabledGestures = [NSHashTable weakObjectsHashTable];
     self.hostFrozenScrollViews = [NSHashTable weakObjectsHashTable];
@@ -1204,6 +1282,28 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.dimView.userInteractionEnabled = NO;
     self.dimView.hidden = YES;
     [self.panel addSubview:self.dimView];
+    self.titleLabel = [UILabel new];
+    self.titleLabel.text = @"App";
+    // Use the font captured from the host's own large title in a previous session.
+    // Without it the first frames draw with the UIFontMetrics-scaled fallback (39pt
+    // line height) and the title visibly shrinks once the probe replaces it with
+    // the host's font (37pt). Same story as the title x: measure once, keep forever.
+    UIFont *savedTitleFont = nil;
+    NSData *fontData = [NSUserDefaults.standardUserDefaults dataForKey:LGTitleFont];
+    if (fontData) {
+        savedTitleFont = [NSKeyedUnarchiver unarchivedObjectOfClass:UIFont.class fromData:fontData error:nil];
+    }
+    if ([savedTitleFont isKindOfClass:UIFont.class]) {
+        self.titleLabel.font = savedTitleFont;
+        self.titleLabel.adjustsFontForContentSizeCategory = NO;
+    } else {
+        UIFont *titleBase = [UIFont systemFontOfSize:34 weight:UIFontWeightBold];
+        self.titleLabel.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleLargeTitle] scaledFontForFont:titleBase];
+        self.titleLabel.adjustsFontForContentSizeCategory = YES;
+    }
+    self.titleLabel.textColor = UIColor.labelColor;
+    [self.panel addSubview:self.titleLabel];
+    self.cachedNativeTitleFrame = CGRectNull;   // nothing measured yet; drives the fast retry
     self.currentSpaceID = LGSessionSpaceID ?: LGHomeSpace;
     self.spaceCollections = [NSMutableDictionary new];
     self.loadedSpaces = [NSMutableSet new];
@@ -1218,22 +1318,24 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.spaceControl = [UIPageControl new];
     self.spaceControl.pageIndicatorTintColor = UIColor.tertiaryLabelColor;
     self.spaceControl.currentPageIndicatorTintColor = UIColor.labelColor;
+    // 只画圆点：不设置每页的 indicatorImage（原来主空间那页是 house.fill，
+    // 像一条常驻的「主页」图标挂在 tab 栏上方，还会被 tab 栏压掉一半）。
+    self.spaceControl.hidesForSinglePage = NO;
     self.spaceControl.accessibilityLabel = @"应用空间";
     self.spaceControl.accessibilityHint = @"主空间左右各最多两个空间；拖动图标到边缘可创建空间";
     [self.spaceControl addTarget:self action:@selector(spaceControlChanged:) forControlEvents:UIControlEventValueChanged];
     [self.panel addSubview:self.spaceControl];
-    // One floating button: tap switches layout, long press opens settings. The icon
-    // shows the *target* mode, so it reads as "go there".
-    UIButtonConfiguration *switchConfig = [UIButtonConfiguration filledButtonConfiguration];
-    switchConfig.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    self.switchButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.switchButton.configuration = switchConfig;
-    [self.switchButton addTarget:self action:@selector(toggleMode) forControlEvents:UIControlEventTouchUpInside];
-    UILongPressGestureRecognizer *switchPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
-    switchPress.minimumPressDuration = 0.45;
-    [self.switchButton addGestureRecognizer:switchPress];
-    [self.view addSubview:self.switchButton];
-    [self lgUpdateSwitchButton];
+    // The "App" title is the single entry point: tap switches layout, long press
+    // opens settings. The old bottom-right blue switch button is gone; its two
+    // gestures live here.
+    self.titleLabel.userInteractionEnabled = YES;
+    self.titleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
+    self.titleLabel.accessibilityHint = @"点按切换原生列表 / 宫格，长按打开网格设置";
+    self.titleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMode)];
+    [self.titleLabel addGestureRecognizer:self.titleTap];
+    self.titlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
+    self.titlePress.minimumPressDuration = 0.45;
+    [self.titleLabel addGestureRecognizer:self.titlePress];
     self.longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
     self.longPress.minimumPressDuration = 0.3;
     self.longPress.delegate = self;   // keep long press off the close badge
@@ -1248,6 +1350,92 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     [self loadBackground];
     [self refresh];
 }
+// First large-title label the host has on screen. Used once per session to
+// match our "App" against the real one while switching layouts.
+- (UILabel *)lgNativeLargeTitle {
+    UIWindow *window = self.view.window;
+    if (!window || !window.rootViewController) return nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window.rootViewController.view];
+    NSUInteger visited = 0;
+    while (queue.count > 0 && visited < 800) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if ([view isKindOfClass:UILabel.class]) {
+            UILabel *label = (UILabel *)view;
+            // Never match our own "App" — it is the same size and would make the
+            // alignment read its own position back.
+            if ([label isDescendantOfView:self.view]) {
+                continue;
+            }
+            if (label.font.pointSize >= 30 && label.font.pointSize <= 40 &&
+                label.text.length > 0 && !label.hidden && label.alpha > 0.05) return label;
+        }
+        for (UIView *sub in view.subviews) if (sub != self.view) [queue addObject:sub];
+    }
+    return nil;
+}
+
+// Collapsed inline title in the navigation bar ("App", 14–28pt). The native list
+// always keeps it on screen once the large title scrolls away, so the title
+// gestures stay reachable there too.
+- (UILabel *)lgNativeInlineTitle {
+    UINavigationBar *bar = self.navigationController.navigationBar;
+    if (!bar || bar.hidden) return nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:bar];
+    NSUInteger visited = 0;
+    while (queue.count > 0 && visited < 300) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if ([view isKindOfClass:UILabel.class]) {
+            UILabel *label = (UILabel *)view;
+            if (label.window && !label.hidden && label.alpha > 0.05 &&
+                label.font.pointSize >= 14 && label.font.pointSize <= 28 &&
+                label.text.length > 0 && [label.text isEqualToString:self.titleLabel.text]) return label;
+        }
+        if (view.subviews.count > 0 && visited < 300) [queue addObjectsFromArray:view.subviews];
+    }
+    return nil;
+}
+- (BOOL)lgTitleLabelOnScreen:(UILabel *)label {
+    if (!label || !label.window || label.hidden || label.alpha <= 0.05) return NO;
+    CGRect rect = [label convertRect:label.bounds toView:label.window];
+    return !CGRectIsEmpty(rect) && CGRectIntersectsRect(rect, label.window.bounds);
+}
+
+// Native large title frame in our own coordinates. Probed once a second rather than
+// on every layout pass: it walks the whole window, and the value only changes when
+// the host re-lays out. CGRectNull means "not found yet", which makes the caller fall
+// back to its own default.
+- (CGRect)lgNativeTitleFrame {
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    // Retry fast until the first success. At mount our view has no window yet and
+    // the large title is not rendered, so the first probe fails and the fallback is
+    // used; once measured the 1s cadence is plenty.
+    CFTimeInterval interval = CGRectIsNull(self.cachedNativeTitleFrame) ? 0.15 : 1.0;
+    if (now - self.lastNativeTitleProbe < interval) return self.cachedNativeTitleFrame;
+    self.lastNativeTitleProbe = now;
+    UILabel *label = [self lgNativeLargeTitle];
+    if (!label) return self.cachedNativeTitleFrame;   // keep the last good reading
+    self.cachedNativeTitleFrame = [label convertRect:label.bounds toView:self.view];
+    if (label.font && label.font.pointSize > 0) {
+        self.cachedNativeTitleFont = label.font;
+        // Persist the font object too, so the next launch draws the first frame with
+        // it instead of the scaled fallback (which reads one notch bigger).
+        NSData *fontData = [NSKeyedArchiver archivedDataWithRootObject:label.font
+                                              requiringSecureCoding:NO error:nil];
+        if (fontData) [NSUserDefaults.standardUserDefaults setObject:fontData forKey:LGTitleFont];
+    }
+    CGFloat hostX = CGRectGetMinX(self.cachedNativeTitleFrame);
+    if (hostX > 4 && hostX < 60) {
+        // Persist: the next launch starts on the measured value instead of flashing
+        // the fallback for a fraction of a second.
+        [NSUserDefaults.standardUserDefaults setDouble:hostX forKey:LGTitleX];
+    }
+    return self.cachedNativeTitleFrame;
+}
+
 - (CGFloat)lgTopInset {
     // Anchor on the bar's *buttons*, not on the bar's height. The bar grows by ~52pt
     // for the large title and again by ~52pt when the search field is revealed; both
@@ -1300,9 +1488,19 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     [self lgUpdateTabVisibility];
     // Another tab is up: the host page underneath owns the screen.
     if (!self.onAppsTab) return;
+    // SwiftUI may rebuild the page (and its large title) after a tab switch;
+    // re-attach the title gestures whenever the label was replaced.
+    if (self.nativeMode) [self lgAttachHostTitleGestures:YES];
     if (!self.nativeMode) {
+        CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+        // SwiftUI rebuilds the page (and its search bar) on tab switches, so
+        // re-apply the suppression a couple of times per second.
+        if (now - self.lastSuppressTime > 0.5) {
+            self.lastSuppressTime = now;
+            [self lgSuppressNativeSearch:YES];
+        }
         [self lgFreezeHostContent:YES];
-        CFTimeInterval runningNow = CFAbsoluteTimeGetCurrent();
+        CFTimeInterval runningNow = now;
         if (runningNow - self.lastRunningCheck > 1.0) {
             self.lastRunningCheck = runningNow;
             [self lgRefreshRunningBadges];
@@ -1329,26 +1527,21 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.backgroundView.frame = self.panel.bounds;
     self.dimView.frame = self.panel.bounds;
     [self lgLayoutContentWithWidth:w height:h top:top safe:safe];
-    // The gear sits just above the tab bar. safeAreaInsets.bottom is the tab bar's
-    // own inset, so clamp to its real top edge instead.
-    CGFloat bottomLimit = h - safe.bottom;
-    UITabBar *tabBar = self.tabBarController.tabBar;
-    if (tabBar && !tabBar.hidden && tabBar.window) {
-        CGRect tabFrame = [tabBar convertRect:tabBar.bounds toView:self.view];
-        if (!CGRectIsEmpty(tabFrame)) bottomLimit = MIN(bottomLimit, CGRectGetMinY(tabFrame));
-    }
-    CGFloat buttonHeight = 44, settingsWidth = 44;
-    self.switchButton.frame = CGRectMake(MAX(8, w - 16 - settingsWidth), MAX(0, bottomLimit - buttonHeight - 14), settingsWidth, buttonHeight);
     // Forced, not throttled: when the Apps tab comes back this is the first thing
     // that runs, and the panel has to be visible again in this same frame or the
     // native list paints once underneath it.
     [self lgUpdateTabVisibilityForce:YES];
+    if (self.onAppsTab && self.nativeMode) [self lgAttachHostTitleGestures:YES];
+    else [self lgAttachHostTitleGestures:NO];
     // SwiftUI re-inserts its page view when a tab returns, which can put it above the
     // overlay until the next tick; do it here so the frame is already correct.
     if (self.view.superview && self.view.superview.subviews.lastObject != self.view) {
         [self.view.superview bringSubviewToFront:self.view];
     }
     if (self.onAppsTab) {
+        // First layout after a tab return: the host's search bar may have been
+        // rebuilt by SwiftUI in the same pass, so suppress it here as well.
+        if (!self.nativeMode) [self lgSuppressNativeSearch:YES];
         [self lgFreezeHostContent:!self.nativeMode];
     }
     [self syncIconAppearance];
@@ -1357,13 +1550,42 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 // Grid frame inside the panel. Kept separate from viewDidLayoutSubviews so a
 // compact-top toggle can re-run just this without a full layout pass.
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe {
-    CGFloat contentTop = top + 6;
+    // Probe first (once a second), then borrow the host's font before measuring the
+    // line height, so the title is the same object the native page draws.
+    [self lgNativeTitleFrame];
+    if (self.cachedNativeTitleFont) {
+        self.titleLabel.adjustsFontForContentSizeCategory = NO;
+        self.titleLabel.font = self.cachedNativeTitleFont;
+    }
+    CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
+    // +13 puts the title exactly on the host's 119.333; with the host's font copied
+    // over, the old "2pt too low" reading no longer applies.
+    CGFloat contentTop = top + 13 + titleHeight + 6;
+    // The title follows the host's own large title, which is the only value guaranteed
+    // to match. The search field is NOT the anchor: on iOS 26 the host title sits at
+    // 20pt while its search text starts at 16pt, so deriving the title x from the
+    // field put it 4pt left.
+    CGFloat inset = 16;
+    CGFloat savedX = [NSUserDefaults.standardUserDefaults doubleForKey:LGTitleX];
+    if (savedX > 4 && savedX < 60) inset = savedX;
+    CGRect hostTitle = [self lgNativeTitleFrame];
+    if (!CGRectIsNull(hostTitle)) {
+        CGFloat hostX = CGRectGetMinX(hostTitle);
+        if (hostX > 4 && hostX < 60) inset = hostX;
+    }
+    // Hit area follows the text itself: taps right of "App" must not toggle.
+    CGFloat titleMaxW = MAX(0, w - inset * 2);
+    CGFloat titleW = MIN(titleMaxW, ceil([self.titleLabel sizeThatFits:CGSizeMake(titleMaxW, titleHeight)].width) + 4);
+    self.titleLabel.frame = CGRectMake(inset, top + 13, titleW, titleHeight);
     CGRect frame = CGRectMake(0, contentTop, w,
         MAX(0, h - contentTop - safe.bottom - 12));
     BOOL resized = !CGSizeEqualToSize(self.spacesPager.bounds.size, frame.size);
     if (resized && self.draggingCell) [self finishSpaceDragCancelled:YES];
     self.spacesPager.frame = frame;
-    self.spaceControl.frame = CGRectMake(64, CGRectGetMaxY(frame), MAX(0, w - 128), 24);
+    // 分页圆点贴在 tab 栏（安全区）上沿，而不是 grid 的底部：grid 的 frame 已经预留了
+    // safe.bottom + 12，再按 CGRectGetMaxY(frame) 摆会正好落进 tab 栏里被盖住。
+    CGFloat dotY = MAX(frame.origin.y, h - safe.bottom - 24 - 8);
+    self.spaceControl.frame = CGRectMake(64, dotY, MAX(0, w - 128), 24);
     [self layoutSpacesAligned:resized];
     if (!self.loggedLayout && self.view.window) {
         self.loggedLayout = YES;
@@ -1497,12 +1719,13 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     BOOL onApps = state ? state.boolValue : YES;
     self.onAppsTab = onApps;
     // The overlay sits in the container shared by all four tabs, so on any other tab
-    // it would paint the grid over that page. Hide the content and the button, but
-    // keep the (transparent, hit-test-passing) view itself mounted so switching back
-    // does not depend on a probe that may not be able to read the current tab.
+    // it would paint the grid over that page. Keep the (transparent, hit-test-passing)
+    // view itself mounted so switching back does not depend on a probe that may not
+    // be able to read the current tab.
     self.panel.hidden = self.nativeMode || !onApps;
-    self.switchButton.hidden = !onApps;
     if (!onApps) [self finishSpaceDragCancelled:YES];
+    if (onApps && self.nativeMode) [self lgAttachHostTitleGestures:YES];
+    else [self lgAttachHostTitleGestures:NO];
     // The freeze pass disables every sibling of the overlay — on the shared container
     // that includes the other three tabs, which would leave them unresponsive.
     if (!onApps && !self.nativeMode) [self lgFreezeHostContent:NO];
@@ -1540,13 +1763,46 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     if (scrollView == self.spacesPager) self.spaceTransitioning = NO;
 }
 
-- (void)lgUpdateSwitchButton {
-    BOOL toNative = !self.nativeMode;
-    UIButtonConfiguration *config = self.switchButton.configuration;
-    config.image = [UIImage systemImageNamed:(toNative ? @"list.bullet" : @"square.grid.3x3.fill")];
-    self.switchButton.configuration = config;   // struct: reassign to apply
-    self.switchButton.accessibilityLabel = toNative ? @"切换到列表布局" : @"切换到宫格布局";
-    self.switchButton.accessibilityHint = @"长按打开网格设置";
+// The host's "App" large title is the entry point in native mode. Gestures are
+// attached to the host's own label and fully restored when the grid is up or
+// another tab is selected. Nothing else of the host navigation bar is changed.
+- (void)lgAttachHostTitleGestures:(BOOL)attach {
+    if (!attach) {
+        [self lgDetachHostTitleGestures];
+        return;
+    }
+    UILabel *label = self.lgHostTitleLabel;
+    if ([self lgTitleLabelOnScreen:label]) return;   // still attached and visible
+    UILabel *found = [self lgNativeLargeTitle];
+    if (![self lgTitleLabelOnScreen:found]) found = [self lgNativeInlineTitle];
+    if (!found) return;
+    [self lgDetachHostTitleGestures];
+    self.lgHostTitleLabel = found;
+    self.lgHostTitleWasInteractive = found.userInteractionEnabled;
+    self.lgHostTitleOldTraits = found.accessibilityTraits;
+    self.lgHostTitleOldHint = found.accessibilityHint;
+    found.userInteractionEnabled = YES;
+    found.accessibilityTraits = self.lgHostTitleOldTraits | UIAccessibilityTraitButton;
+    found.accessibilityHint = @"点按切回宫格布局，长按打开网格设置";
+    self.lgHostTitleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMode)];
+    [found addGestureRecognizer:self.lgHostTitleTap];
+    self.lgHostTitlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
+    self.lgHostTitlePress.minimumPressDuration = 0.45;
+    [found addGestureRecognizer:self.lgHostTitlePress];
+}
+- (void)lgDetachHostTitleGestures {
+    UILabel *label = self.lgHostTitleLabel;
+    if (label) {
+        if (self.lgHostTitleTap) [label removeGestureRecognizer:self.lgHostTitleTap];
+        if (self.lgHostTitlePress) [label removeGestureRecognizer:self.lgHostTitlePress];
+        label.userInteractionEnabled = self.lgHostTitleWasInteractive;
+        label.accessibilityTraits = self.lgHostTitleOldTraits;
+        label.accessibilityHint = self.lgHostTitleOldHint;
+    }
+    self.lgHostTitleLabel = nil;
+    self.lgHostTitleTap = nil;
+    self.lgHostTitlePress = nil;
+    self.lgHostTitleOldHint = nil;
 }
 - (void)toggleMode {
     if (self.nativeMode) [self showGrid]; else [self showNative];
@@ -1559,7 +1815,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)applyMode {
     if (self.nativeMode) [self finishSpaceDragCancelled:YES];
     self.panel.hidden = self.nativeMode || !self.onAppsTab;
-    [self lgUpdateSwitchButton];
+    if (self.nativeMode && self.onAppsTab) [self lgAttachHostTitleGestures:YES];
+    else [self lgAttachHostTitleGestures:NO];
+    [self lgSuppressNativeSearch:!self.nativeMode];
     [self lgFreezeHostContent:!self.nativeMode];
     LGSessionNativeMode = self.nativeMode;
 }
@@ -1575,8 +1833,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.presentedViewController.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     [self syncIconAppearance];
 }
-- (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; [self applyMode]; }
-- (void)showGrid { self.nativeMode = NO; self.loggedLayout = NO; [self applyMode]; [self refresh]; }
+- (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; }
+- (void)showGrid { self.nativeMode = NO; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; [self refresh]; }
 - (void)refresh {
     [self.failedIcons removeAllObjects];
     [self.iconQueue removeAllObjects];
@@ -2058,7 +2316,12 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.backgroundView.image = image;
     self.backgroundView.hidden = image == nil;
     self.dimView.hidden = image == nil;
-    self.panel.backgroundColor = image ? UIColor.clearColor : UIColor.systemGroupedBackgroundColor;
+    // The panel is the opaque base layer. Never make it clear: if the background
+    // image is missing or fails to decode, everything underneath (the host's
+    // native list, search bar and navigation chrome) would show through the grid.
+    // With an image the panel stays opaque behind it so a partially transparent
+    // image can never leak the host either.
+    self.panel.backgroundColor = UIColor.systemGroupedBackgroundColor;
 }
 - (void)chooseBackground {
     [self chooseImageForEntry:nil retries:3];
@@ -2214,8 +2477,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
         return;
     }
     UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-    share.popoverPresentationController.sourceView = self.switchButton;
-    share.popoverPresentationController.sourceRect = self.switchButton.bounds;
+    share.popoverPresentationController.sourceView = self.view;
+    share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
     [self presentViewController:share animated:YES completion:nil];
 }
 
@@ -2282,10 +2545,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.spaceControl.hidden = NO;
     self.spaceControl.enabled = !self.draggingCell;
     self.spaceControl.numberOfPages = self.spaces.count;
-    for (NSUInteger i = 0; i < self.spaces.count; i++) {
-        BOOL home = [self.spaces[i][@"id"] isEqual:LGHomeSpace];
-        [self.spaceControl setIndicatorImage:home ? [UIImage systemImageNamed:@"house.fill"] : nil forPage:i];
-    }
     self.spaceControl.currentPage = LGSpaceIndex(self.spaces, self.currentSpaceID);
     // Publish item counts before changing frames/offsets can ask UIKit for cells.
     [self reloadSpaceCells];
@@ -2699,6 +2958,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)dealloc {
     [self.dragTimer invalidate];
     if (self.inactiveObserver) [NSNotificationCenter.defaultCenter removeObserver:self.inactiveObserver];
+    [self lgSuppressNativeSearch:NO];
     [self lgFreezeHostContent:NO];
 }
 
@@ -3425,23 +3685,54 @@ __attribute__((constructor)) static void LGInitialize(void) {
 }
 
 - (UIView *)headerView {
+    // Title only: the sheet is dismissed by tapping outside it or dragging it
+    // down, so the old top-right 完成 button is gone.
     UILabel *title = [UILabel new];
     title.text = self.nativeMode ? @"布局" : @"网格设置";
     title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
     title.adjustsFontForContentSizeCategory = YES;
     [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    [close setImage:[UIImage systemImageNamed:@"xmark.circle.fill"] forState:UIControlStateNormal];
-    close.tintColor = UIColor.tertiaryLabelColor;
-    [close addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
-    [close.widthAnchor constraintEqualToConstant:30].active = YES;
-    [close.heightAnchor constraintEqualToConstant:30].active = YES;
-
-    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[title, [UIView new], close]];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[title, [UIView new]]];
     row.axis = UILayoutConstraintAxisHorizontal;
     row.alignment = UIStackViewAlignmentCenter;
     return row;
+}
+
+// The settings sheet has no 完成 button: tapping the empty area around the
+// sheet closes it. The system sheet only occupies the lower part of the screen;
+// a transparent overlay covering the dimmed area above/around it does the
+// dismissal (drag-to-dismiss still works too).
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self installOutsideDismiss];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (self.outsideDismiss && self.view.window) {
+        self.outsideDismiss.frame = self.view.window.bounds;
+        [self.view.window bringSubviewToFront:self.outsideDismiss];
+    }
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.outsideDismiss removeFromSuperview];
+    self.outsideDismiss = nil;
+}
+- (void)installOutsideDismiss {
+    if (self.outsideDismiss) return;
+    UIWindow *window = self.view.window;
+    if (!window) return;
+    UIView *overlay = [UIView new];
+    overlay.backgroundColor = UIColor.clearColor;
+    overlay.frame = window.bounds;
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.userInteractionEnabled = YES;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeTapped)];
+    tap.cancelsTouchesInView = NO;
+    [overlay addGestureRecognizer:tap];
+    self.outsideDismiss = overlay;
+    [window addSubview:overlay];
 }
 
 - (UIView *)rowWithTitle:(NSString *)title control:(UIView *)control {

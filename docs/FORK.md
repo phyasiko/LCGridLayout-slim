@@ -5,6 +5,24 @@ AGPL-3.0 第 5(a) 条要求衍生作品标注修改并给出日期。以下是�
 
 同步上游时不要删除本文件，也不要删掉 `.github/upstream-state.json`。
 
+## 0.0.7 UI 回归修复（本地，未构建）
+
+用户反馈 0.0.7 上「原来的列表和搜索框在背景里面了」「主页图标还在那个地方」。
+排查结论：移除 `lgSuppressNativeSearch:` 后，LiveContainer 自己的搜索栏（半透明玻璃胶囊、
+放大镜与「搜索」占位文字）重新浮在网格第一排图标之上；空间分页器把主空间页的
+`indicatorImage` 设成 `house.fill`，房子图标只有上半截露在 tab 栏外；同时 `loadBackground`
+在有背景图文件时把 `panel.backgroundColor` 设成 `clearColor`，一旦图片缺失/解码失败整个面板透明。
+
+- 恢复宿主搜索压制：重新引入 `LGIsSearchField`/`LGCollectSearchBars` 与
+  `lgSuppressNativeSearch:`（`suppressedSearchViews` 记录被隐藏的宿主搜索栏，原生模式恢复）。
+  在 `applyMode`、`viewDidLayoutSubviews`、`dealloc` 调用，并在 `lgSyncLayout` 里每 0.5s 重施一次
+  （SwiftUI 切 tab 会重建搜索栏）。
+- 删除分页器的 `setIndicatorImage:house.fill`（`rebuildSpaces` 里），`spaceControl` 只用普通圆点；
+  `lgLayoutContentWithWidth:` 中分页条位置改为 `h - safe.bottom - 24 - 8`，贴 tab 栏上沿而不是
+  `CGRectGetMaxY(frame)`（原公式落在 tab 栏/安全区里被压住）。
+- `loadBackground` 不再把 `panel.backgroundColor` 设为 `clearColor`，始终为
+  `systemGroupedBackgroundColor`；背景图层（`backgroundView`/`dimView`）保持照旧盖在其上。
+
 ## 0.0.6 本地精简（基于 0.0.6 源码）
 
 用户要求移除搜索框、底部「共 N 个 App」计数和「App」大标题，并顺带清理架构。
@@ -577,3 +595,27 @@ Menu {
 
 选项来自 `AppSortType: CaseIterable`，运行时无法追加 case，SwiftUI 的 `Menu` 也没有
 外部注入子项的 API。不改 IPA、不 hook 的前提下只能放弃，最终仍用长按。
+
+## 0.0.8 恢复「App」大标题（本地，未构建）
+
+- 保留左上角「App」大标题：在 `loadView` 重新加入 `titleLabel`（34pt Bold，`UIFontMetrics` 自适应，`UIColor.labelColor`），并恢复 `LGTitleX` / `LGTitleFont` 两个缓存键与 `lgNativeLargeTitle` / `lgNativeTitleFrame` 宿主大标题探测。
+- `lgLayoutContentWithWidth:height:top:safe:` 恢复 `contentTop = top + 13 + titleHeight + 6`，`titleLabel.frame = CGRectMake(inset, top + 13, w - inset*2, titleHeight)`，其中 `inset` 取宿主大标题 x（缓存值 4..60 内有效，否则 16pt）。
+- `showNative` / `showGrid` 重置 `lastNativeTitleProbe`，切换后立即重新测量。
+- 已有的搜索栏压制、面板不透明、圆点分页指示保持不变。本次未编译、未推送。
+
+## 0.0.8 后续（本地，未构建）：右下角悬浮按钮并入「App」大标题
+
+- 删除右下角蓝色悬浮 `switchButton`（点击切原生/网格、长按开设置）及其布局、定位、`lgUpdateSwitchButton`、`setup` 挂载；`exportLog` 的 iPad popover 锚点改为 `self.view` 中心。
+- 「App」大标题成为唯一交互入口：
+  - 网格模式：插件自绘的 `titleLabel` 打开 `userInteractionEnabled`，挂 `UITapGestureRecognizer -> toggleMode` 与 `UILongPressGestureRecognizer(0.45s) -> handleSwitchLongPress:`；标题 frame 宽度收紧到文字宽度（+4pt），点「App」右侧空白不误触。
+  - 原生列表模式：`lgAttachHostTitleGestures:` 探测宿主大标题（`lgNativeLargeTitle`），给宿主 UILabel 暂挂同样两个手势并标记 `UIAccessibilityTraitButton` + 无障碍提示；`lgDetachHostTitleGestures` 在切回网格 / 离开 App 标签页 / 进入编辑时移除手势并恢复原 `userInteractionEnabled`、`accessibilityTraits`、`accessibilityHint`。
+  - 挂载点：`applyMode`、`lgUpdateTabVisibilityForce:`、`viewDidLayoutSubviews`、`lgSyncLayout`（SwiftUI 重建宿主大标题后自动重挂）。
+- 顶部悬浮导航栏、tab 栏、搜索栏仍由宿主自己绘制，插件不改其结构；仅通过 `lgSuppressNativeSearch:` / `lgFreezeHostContent:` 做避让。
+- 本次只改源码与交互预览页，未编译、未推送 Actions。
+
+## 0.0.8（本地 → 编译）：设置面板去掉「完成」按钮
+
+- 网格设置/布局面板的 `headerView` 去掉右上角关闭按钮（`xmark.circle.fill`），只保留标题，点空白处即可收起面板。
+- 新增 `outsideDismiss` 透明点击层：面板 `viewDidAppear:` 时铺在窗口上，点标题栏/空白区域即 `closeTapped` 关闭；`viewLayoutSubviews` 保持铺满窗口并置顶，`viewWillDisappear:` 移除。
+- 原生模式分支底部的「取消」按钮保留。交互预览页同步删除面板头部的「完成」按钮（点遮罩/空白处收起）。
+- `VERSION` 提升到 0.0.8，推送 GitHub Actions 构建 dylib。
