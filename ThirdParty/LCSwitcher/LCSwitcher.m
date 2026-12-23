@@ -29,6 +29,63 @@
 @class LCSwitcherDrawerView;
 @class LCSwitcherHandoffView;
 
+// MARK: - 与 LCGridLayout 共享的设置键和通知
+//
+// 两个 dylib 在同一宿主进程里运行：LCSwitcher 的底部模式键负责在网格与宿主原生列表之间切换，
+// 设置页写入的是网格读取的同一批 NSUserDefaults 键，并通过通知即时刷新已挂载的网格覆盖层。
+static NSString *const LCGridColumnsKey = @"LCGridLayout.columns";
+static NSString *const LCGridShowNamesKey = @"LCGridLayout.showNames";
+static NSString *const LCGridIconScaleKey = @"LCGridLayout.iconScale";
+static NSString *const LCGridAppearanceKey = @"LCGridLayout.appearance";
+static NSString *const LCGridCompactTopKey = @"LCGridLayout.compactTop";
+static NSString *const LCGridNativeModeKey = @"LCGridLayout.nativeMode";
+static NSString *const LCGridModeDidChangeNotification = @"LGModeDidChangeNotification";
+static NSString *const LCGridModeWillChangeNotification = @"LGModeWillChangeNotification";
+static NSString *const LCGridSharedSettingsDidChangeNotification = @"LGSharedSettingsDidChangeNotification";
+
+static inline CGFloat LCGridClampedIconScale(CGFloat scale) {
+    return isfinite(scale) && scale > 0 ? MIN(1.25, MAX(0.75, scale)) : 1.0;
+}
+
+// 背景图：与网格一致，存于宿主的 Application Support/LCGridLayout/background.jpg
+static NSString *LCGridBackgroundPath(void) {
+    NSURL *support = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *dir = [support URLByAppendingPathComponent:@"LCGridLayout" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:@"background.jpg"].path;
+}
+
+static BOOL LCGridBackgroundExists(void) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:LCGridBackgroundPath()];
+}
+
+// 当前是否处于原生列表（网格关闭）。默认 NO＝安装后直接进入网格。
+static BOOL LCGridLayoutModeActive(void) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if ([ud objectForKey:LCGridNativeModeKey] == nil) return YES;
+    return ![ud boolForKey:LCGridNativeModeKey];
+}
+
+static void LCSetGridLayoutModeActive(BOOL active) {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCGridModeWillChangeNotification object:nil];
+    [ud setBool:!active forKey:LCGridNativeModeKey];
+    [ud synchronize];
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCGridModeDidChangeNotification object:nil];
+}
+
+static void LCNotifyGridSharedSettingsChanged(void) {
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCGridSharedSettingsDidChangeNotification object:nil];
+}
+
+// 多任务窗口辅助（定义在文件后部，先声明以便前面的调用点可见）
+static NSArray<UIViewController *> *LCGridCollectWindowHostedDecoratedVCs(Class dvcCls, UIWindow **outWindow);
+static UIViewController *LCGridFindDecoratedVC(NSString *uuid);
+static void LCGridWeakRefreshAppList(void);
+static void LCGridCloseDecoratedWindow(UIViewController *vc);
+
+
 // MARK: - 强制跟随系统旋转 & 画面缩放 Hook 与单应用状态管理
 
 static BOOL gForceAutoRotateEnabled = NO;
@@ -3467,56 +3524,6 @@ static void LCPresentBeadSettingsSheet(void) {
 }
 
 @end
-
-// MARK: - 与 LCGridLayout 共享的设置键和通知
-//
-// 两个 dylib 在同一宿主进程里运行：LCSwitcher 的底部模式键负责在网格与宿主原生列表之间切换，
-// 设置页写入的是网格读取的同一批 NSUserDefaults 键，并通过通知即时刷新已挂载的网格覆盖层。
-static NSString *const LCGridColumnsKey = @"LCGridLayout.columns";
-static NSString *const LCGridShowNamesKey = @"LCGridLayout.showNames";
-static NSString *const LCGridIconScaleKey = @"LCGridLayout.iconScale";
-static NSString *const LCGridAppearanceKey = @"LCGridLayout.appearance";
-static NSString *const LCGridCompactTopKey = @"LCGridLayout.compactTop";
-static NSString *const LCGridNativeModeKey = @"LCGridLayout.nativeMode";
-static NSString *const LCGridModeDidChangeNotification = @"LGModeDidChangeNotification";
-static NSString *const LCGridModeWillChangeNotification = @"LGModeWillChangeNotification";
-static NSString *const LCGridSharedSettingsDidChangeNotification = @"LGSharedSettingsDidChangeNotification";
-
-static inline CGFloat LCGridClampedIconScale(CGFloat scale) {
-    return isfinite(scale) && scale > 0 ? MIN(1.25, MAX(0.75, scale)) : 1.0;
-}
-
-// 背景图：与网格一致，存于宿主的 Application Support/LCGridLayout/background.jpg
-static NSString *LCGridBackgroundPath(void) {
-    NSURL *support = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
-    NSURL *dir = [support URLByAppendingPathComponent:@"LCGridLayout" isDirectory:YES];
-    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir URLByAppendingPathComponent:@"background.jpg"].path;
-}
-
-static BOOL LCGridBackgroundExists(void) {
-    return [[NSFileManager defaultManager] fileExistsAtPath:LCGridBackgroundPath()];
-}
-
-// 当前是否处于原生列表（网格关闭）。默认 NO＝安装后直接进入网格。
-static BOOL LCGridLayoutModeActive(void) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud objectForKey:LCGridNativeModeKey] == nil) return YES;
-    return ![ud boolForKey:LCGridNativeModeKey];
-}
-
-static void LCSetGridLayoutModeActive(BOOL active) {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [[NSNotificationCenter defaultCenter] postNotificationName:LCGridModeWillChangeNotification object:nil];
-    [ud setBool:!active forKey:LCGridNativeModeKey];
-    [ud synchronize];
-    [[NSNotificationCenter defaultCenter] postNotificationName:LCGridModeDidChangeNotification object:nil];
-}
-
-static void LCNotifyGridSharedSettingsChanged(void) {
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    [[NSNotificationCenter defaultCenter] postNotificationName:LCGridSharedSettingsDidChangeNotification object:nil];
-}
 
 // MARK: - 宿主多任务窗口（原生 LiveContainer 3.8.x）
 
