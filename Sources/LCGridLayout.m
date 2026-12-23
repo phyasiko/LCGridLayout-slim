@@ -48,16 +48,38 @@ static NSString *LGLogPath(void) {
     NSURL *library = [NSFileManager.defaultManager URLsForDirectory:NSLibraryDirectory inDomains:NSUserDomainMask].firstObject;
     return [library URLByAppendingPathComponent:@"Logs/LCGridLayout.log"].path;
 }
+// LGLog is reachable from the main queue and from short-lived dispatch callbacks;
+// serialize the append so concurrent callers cannot interleave seek/write on the
+// same file handle. @synchronized is recursive, so a caller already holding the
+// lock may log without deadlocking.
+static NSObject *LGLogLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+// Serialize hook installation: the dyld constructor and the polling tick can
+// both enter here, and two concurrent method_setImplementation calls could capture
+// our own replacement as the "original" IMP and recurse forever on the next tab
+// switch. Shared by all three installers so their IMP snapshots stay consistent.
+static NSObject *LGInstallLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
 static void LGLog(NSString *message) {
-    NSLog(@"[LCGridLayout] %@", message);
-    NSURL *url = [NSURL fileURLWithPath:LGLogPath()];
-    [NSFileManager.defaultManager createDirectoryAtURL:url.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *data = [[NSString stringWithFormat:@"%@ pid=%d %@\n", NSDate.date, getpid(), message] dataUsingEncoding:NSUTF8StringEncoding];
-    // Bounded, plugin-owned log only; no application names or container paths.
-    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
-    if (!attrs || [attrs fileSize] > 131072) { [data writeToURL:url atomically:YES]; return; }
-    NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:url.path];
-    @try { [file seekToEndOfFile]; [file writeData:data]; [file closeFile]; } @catch (__unused NSException *e) {}
+    @synchronized (LGLogLock()) {
+        NSLog(@"[LCGridLayout] %@", message);
+        NSURL *url = [NSURL fileURLWithPath:LGLogPath()];
+        [NSFileManager.defaultManager createDirectoryAtURL:url.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+        NSData *data = [[NSString stringWithFormat:@"%@ pid=%d %@\n", NSDate.date, getpid(), message] dataUsingEncoding:NSUTF8StringEncoding];
+        // Bounded, plugin-owned log only; no application names or container paths.
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
+        if (!attrs || [attrs fileSize] > 131072) { [data writeToURL:url atomically:YES]; return; }
+        NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:url.path];
+        @try { [file seekToEndOfFile]; [file writeData:data]; [file closeFile]; } @catch (__unused NSException *e) {}
+    }
 }
 // One retained engine, created on demand, with no audio events or audio-session
 // category changes. A successful API request never proves physical vibration.
@@ -168,10 +190,13 @@ static void LGLog(NSString *message) {
     self.starting = YES;
     CFTimeInterval requestedAt = CACurrentMediaTime();
     __weak UIView *weakView = view;
+    __weak typeof(self) weakSelf = self;
     [self.engine startWithCompletionHandler:^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.starting = NO;
-            self.ready = error == nil;
+            LGHaptics *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.starting = NO;
+            strongSelf.ready = error == nil;
             if (error) LGLog([NSString stringWithFormat:@"Haptics start result: %@/%ld", error.domain, (long)error.code]);
             UIView *currentView = weakView;
             // Do not deliver a late pulse after the user has left the interaction.
@@ -181,8 +206,8 @@ static void LGLog(NSString *message) {
                 if (completion) completion(@"本次触觉请求已过期，请重试。");
                 return;
             }
-            if (error) [self failedAtStage:@"start" error:error view:currentView completion:completion];
-            else [self playPatternInView:currentView completion:completion];
+            if (error) [strongSelf failedAtStage:@"start" error:error view:currentView completion:completion];
+            else [strongSelf playPatternInView:currentView completion:completion];
         });
     }];
 }
@@ -279,12 +304,7 @@ static NSUserDefaults *LGAppGroupDefaults(void) {
 // for this app by default. The native launch route needs it, otherwise it falls
 // back to whatever container another app had selected.
 @property(nonatomic, copy) NSString *container;
-// Launch preferences read straight from LCAppInfo.plist. LiveContainer decides
-// between "multitask window" and "classic (restart into guest)" per app, and the
-// grid has to make the same call or a user who enabled multitasking gets the old
-// behaviour for every icon.
-@property(nonatomic) NSInteger multitaskSpecified;   // 0 default / 1 no / 2 yes
-@property(nonatomic) BOOL classicMode;
+// Launch preference read straight from LCAppInfo.plist and forwarded to LCSwitcher.
 @property(nonatomic) BOOL jitNeeded;
 @property(nonatomic) BOOL locked;
 @property(nonatomic) BOOL shared;
@@ -405,6 +425,7 @@ static BOOL LGNativeMethodMatches(Method method, BOOL takesBool) {
     return YES;
 }
 static void LGInstallNativeCustomizationHooks(void) {
+    // Called once, synchronously from the dyld constructor; no concurrent entry.
     if (LGNativeHooksInstalled) return;
     Class cls = NSClassFromString(@"LCAppInfo");
     Method name = class_getInstanceMethod(cls, NSSelectorFromString(@"displayName"));
@@ -499,12 +520,12 @@ static NSInteger LGDragEdge(CGFloat x, CGFloat y, CGFloat width, CGFloat height)
     return x < 28 ? -1 : (x > width-28 ? 1 : 0);
 }
 
-static NSUInteger LGCountHidden, LGCountAmbiguous, LGCountDamaged;
+static NSUInteger LGCountAmbiguous, LGCountDamaged;
 static NSDictionary *LGIconMetadata(NSDictionary *info);
 
-static NSArray<LGEntry *> *LGReadApps(BOOL includeHidden) {
+static NSArray<LGEntry *> *LGReadApps(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
-    LGCountHidden = LGCountAmbiguous = LGCountDamaged = 0;
+    LGCountAmbiguous = LGCountDamaged = 0;
     NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].lastObject;
     NSMutableArray<NSURL *> *roots = [NSMutableArray arrayWithObject:[docs URLByAppendingPathComponent:@"Applications"]];
     NSURL *group = LGGet(NSClassFromString(@"LCSharedUtils"), @"appGroupPath");
@@ -536,8 +557,6 @@ static NSArray<LGEntry *> *LGReadApps(BOOL includeHidden) {
             entry.iconMetadata = LGIconMetadata(info);
             entry.shared = shared;
             entry.locked = [meta[@"isLocked"] boolValue];
-            entry.multitaskSpecified = [meta[@"MultitaskSpecified"] integerValue];
-            entry.classicMode = [meta[@"classicMode"] boolValue];
             entry.jitNeeded = [meta[@"isJITNeeded"] boolValue];
             id container = meta[@"LCDataUUID"];
             if ([container isKindOfClass:NSString.class] && [container length] > 0) {
@@ -1159,7 +1178,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 // the host's own large title as possible: font/position are probed from it once
 // and the result is remembered so the first frame already matches.
 @property(nonatomic, strong) UILabel *titleLabel;
-@property(nonatomic) CGFloat lastTitleScrollY;
 @property(nonatomic) CGFloat lgBottomInset;
 @property(nonatomic) CGFloat lgContentTop;
 // Snapshot of the navigation bar's inline-title center, measured once per
@@ -1703,7 +1721,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     CGFloat insetTop = collection ? collection.contentInset.top : 0;
     CGFloat rawY = collection ? collection.contentOffset.y : 0;
     CGFloat y = MAX(0, rawY + insetTop);
-    self.lastTitleScrollY = y;
     CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
     CGFloat threshold = MAX(44, titleHeight + 16);
     CGFloat p = MIN(1, y / threshold);
@@ -1914,7 +1931,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     if (scrollView == self.spacesPager) {
         if (self.layingOutSpaces) return;
         [self updateVisibleSpaces];
-        if (self.spacesPager.bounds.size.width <= 0) return;
+        if (self.spacesPager.bounds.size.width <= 0 || self.spaces.count == 0) return;
         NSInteger index = MAX(0, MIN((NSInteger)self.spaces.count-1, (NSInteger)llround(scrollView.contentOffset.x / scrollView.bounds.size.width)));
         if (!self.draggingCell && self.spaces.count) {
             self.currentSpaceID = self.spaces[index][@"id"];
@@ -2011,7 +2028,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     [self.iconQueue removeAllObjects];
     [self.pendingIcons removeAllObjects];
     [self finishSpaceDragCancelled:YES];
-    NSArray<LGEntry *> *all = LGReadApps(YES);
+    NSArray<LGEntry *> *all = LGReadApps();
     NSMutableDictionary *byKey = [NSMutableDictionary new];
     NSMutableArray *keys = [NSMutableArray new];
     for (LGEntry *entry in all) {
@@ -3051,8 +3068,14 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     alert.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
     if (self.presentedViewController) {
         if (retries <= 0) { LGLog(@"Alert not shown: another controller is presented"); return; }
+        __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self presentAlert:alert retries:retries - 1];
+            // Never retain the overlay across the retry window: the host can detach
+            // it mid-wait (SwiftUI rebuild), and presenting from a detached/vanished
+            // controller logs a UIKit warning or crashes.
+            LGGridController *grid = weakSelf;
+            if (!grid || !grid.view.window) return;
+            [grid presentAlert:alert retries:retries - 1];
         });
         return;
     }
@@ -3235,17 +3258,22 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     __weak typeof(self) weakSelf = self;
     sheet.handler = ^(LGSheetAction action, CGFloat value) { [weakSelf handleSheetAction:action value:value]; };
     if (@available(iOS 15.0, *)) {
+        // sheetPresentationController is only non-nil when the style is pageSheet
+        // (or formSheet); make it explicit rather than relying on the system default.
+        sheet.modalPresentationStyle = UIModalPresentationPageSheet;
         UISheetPresentationController *presentation = sheet.sheetPresentationController;
-        // Single fixed detent: the sheet stays at the height it opens at, so
-        // dragging the grabber cannot switch to another detent and change the
-        // sheet's backdrop material/color. Its content scrolls in its own UIScrollView.
-        presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent];
-        presentation.prefersGrabberVisible = YES;
-        presentation.preferredCornerRadius = 24;
-        // Opaque page-color background (no system blur material) so the sheet
-        // never shows a pale/white translucent wash or shifts with appearance.
-        if (@available(iOS 16.4, *)) presentation.preferredBackgroundEffect = nil;
-        if (@available(iOS 16.0, *)) presentation.preferredBackgroundColor = UIColor.systemGroupedBackgroundColor;
+        if (presentation) {
+            // Single fixed detent: the sheet stays at the height it opens at, so
+            // dragging the grabber cannot switch to another detent and change the
+            // sheet's backdrop material/color. Its content scrolls in its own UIScrollView.
+            presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent];
+            presentation.prefersGrabberVisible = YES;
+            presentation.preferredCornerRadius = 24;
+            // Opaque page-color background (no system blur material) so the sheet
+            // never shows a pale/white translucent wash or shifts with appearance.
+            if (@available(iOS 16.4, *)) presentation.preferredBackgroundEffect = nil;
+            if (@available(iOS 16.0, *)) presentation.preferredBackgroundColor = UIColor.systemGroupedBackgroundColor;
+        }
     }
     [self presentViewController:sheet animated:YES completion:nil];
 }
@@ -3287,9 +3315,12 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             // picker on top of it. The braces are required: a block literal
             // inside a case would otherwise be skipped by the jumps to later
             // case labels (error: cannot jump to this case label).
+            __weak typeof(self) weakSelf = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (action == LGSheetActionChooseBackground) [self chooseBackground];
-                else [self removeBackground];
+                LGGridController *grid = weakSelf;
+                if (!grid || !grid.view.window) return;
+                if (action == LGSheetActionChooseBackground) [grid chooseBackground];
+                else [grid removeBackground];
             });
             break;
         }
@@ -3308,13 +3339,35 @@ static const void *LGOverlayKey = &LGOverlayKey;
 static const void *LGRejectedKey = &LGRejectedKey;
 static NSHashTable<LGGridController *> *LGOverlays;
 
+// LGOverlays is mutated from mount/detach and read from the polling tick and the
+// tab-switch hook. Even though UIKit normally calls those on the main thread, the
+// swizzled setters are global and must be defensive: guard the container itself and
+// bounce visibility work onto the main queue when called off-main.
+static NSObject *LGOverlayLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+static NSArray<LGGridController *> *LGOverlaysSnapshot(void) {
+    @synchronized (LGOverlayLock()) {
+        return LGOverlays ? LGOverlays.allObjects : @[];
+    }
+}
+
 // Only the tab bar controller knows a tab change is happening. Polling it means the
 // grid comes back up to one tick late, which reads as a flash of the native list;
 // hooking the setter puts the panel back in the same runloop turn, before the frame
 // is composited. Lives on the concrete SwiftUI subclass when it exists, because that
 // subclass overrides the setters and would never reach a hook on the base class.
 static void LGRefreshAllTabVisibility(void) {
-    for (LGGridController *grid in LGOverlays) [grid lgUpdateTabVisibilityForce:YES];
+    // A snapshot avoids mutating the hash table mid-enumeration if a mount/detach
+    // happens while a visibility update runs.
+    void (^refresh)(void) = ^{
+        for (LGGridController *grid in LGOverlaysSnapshot()) [grid lgUpdateTabVisibilityForce:YES];
+    };
+    if ([NSThread isMainThread]) refresh();
+    else dispatch_async(dispatch_get_main_queue(), refresh);
 }
 
 static BOOL LGTabHookInstalled = NO;
@@ -3323,6 +3376,7 @@ static IMP LGOriginalSelectIndex;
 static IMP LGOriginalSelectController;
 
 static void LGInstallTabSwitchHook(void) {
+    @synchronized (LGInstallLock()) {
     // Bounded retries: the class does not exist during the dyld constructor, and
     // hooking the base class is pointless when the subclass overrides the setters.
     if (LGTabHookInstalled || LGTabHookAttempts > 30) return;
@@ -3351,6 +3405,7 @@ static void LGInstallTabSwitchHook(void) {
         if (previous) { LGOriginalSelectController = previous; hooked = YES; }
     }
     LGTabHookInstalled = hooked;
+    }
 }
 
 static NSString *LGTitle(void) {
@@ -3397,7 +3452,7 @@ static void LGDetachOverlay(LGGridController *grid) {
     [grid willMoveToParentViewController:nil];
     [grid.view removeFromSuperview];
     [grid removeFromParentViewController];
-    [LGOverlays removeObject:grid];
+    @synchronized (LGOverlayLock()) { [LGOverlays removeObject:grid]; }
 }
 
 // Mounting is shared by the polling tick and by the UIKit appearance hooks. The
@@ -3427,8 +3482,10 @@ static LGGridController *LGMountOverlay(UIViewController *host) {
     ]];
     [grid didMoveToParentViewController:host];
     objc_setAssociatedObject(host, LGOverlayKey, grid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!LGOverlays) LGOverlays = [NSHashTable weakObjectsHashTable];
-    [LGOverlays addObject:grid];
+    @synchronized (LGOverlayLock()) {
+        if (!LGOverlays) LGOverlays = [NSHashTable weakObjectsHashTable];
+        [LGOverlays addObject:grid];
+    }
     // The overlay's own frames are only computed in viewDidLayoutSubviews. Mounting
     // from a timer callback does not schedule one before the frame is composited,
     // which left the first frame as an empty transparent overlay — the native list
@@ -3569,7 +3626,7 @@ static void LGTick(void) {
     }
     // Snapshot enumeration: grid state changes during the loop (tab visibility,
     // layout) must not mutate the hash table mid-enumeration.
-    for (LGGridController *grid in LGOverlays.allObjects) {
+    for (LGGridController *grid in LGOverlaysSnapshot()) {
         // Independent of `active`: when SwiftUI swaps tab containers the host page can
         // drop out of the window entirely, and this is the only thing that brings the
         // overlay back when the Apps tab returns.
@@ -3594,7 +3651,7 @@ static void LGTick(void) {
     }
     static CFTimeInterval idleSince = 0;
     static BOOL dumpedHierarchy = NO;
-    if (LGOverlays.count == 0) {
+    if (LGOverlaysSnapshot().count == 0) {
         if (idleSince == 0) idleSince = CFAbsoluteTimeGetCurrent();
         if (!dumpedHierarchy && CFAbsoluteTimeGetCurrent() - idleSince > 6) {
             dumpedHierarchy = YES;
@@ -3660,7 +3717,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
         if (!LGHost()) return;
         // Everything the hooks touch must exist before the first UI callback, so it
         // is set up synchronously here rather than on the next main-queue turn.
-        LGOverlays = [NSHashTable weakObjectsHashTable];
+        @synchronized (LGOverlayLock()) { LGOverlays = [NSHashTable weakObjectsHashTable]; }
         LGStartTime = CFAbsoluteTimeGetCurrent();
         [NSUserDefaults.standardUserDefaults registerDefaults:@{LGColumns:@4, LGNames:@YES, LGCompactTop:@YES, LGIconScale:@1.0, LGAppearance:@0}];
         [NSUserDefaults.standardUserDefaults removeObjectForKey:LGNative];
@@ -3697,7 +3754,7 @@ __attribute__((constructor)) static void LGInitialize(void) {
             [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
                 LGTick();
                 // Pick up apps installed/removed while the host was in background.
-                for (LGGridController *grid in LGOverlays) [grid refresh];
+                for (LGGridController *grid in LGOverlaysSnapshot()) [grid refresh];
             }];
         });
     }

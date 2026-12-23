@@ -665,3 +665,21 @@ Menu {
 3. **「App」标题随滚动上移折叠**：修正 `lgUpdateTitleCollapse` 的滚动量——`UICollectionView` 起始 `contentOffset.y = -contentInset.top`，此前直接用原始 offset 使大标题区间内 `p` 恒为 0（标题不动）。改为内容相对滚动量 `y = contentOffset.y + contentInset.top`，`p = y / threshold`，大标题沿 `largeCenterY -> cachedInlineCenterY` 上移到导航栏内联位置并淡出，内联标题同步淡入；`topFadeView` / `bottomFadeView` / `lgUpdateEdgeFades` 完全不动，保留用户已认可的官方柔和滚动边缘过渡。
 4. **修复与 oilycn/LCSwitcher 的多任务启动冲突**：新增 `lgLaunchViaLCSwitcher:`，检测到 `LCSwitcher` 时按 `LCSwitcherAppInfo` + `+presentTransitionAndSwitchToApp:completion:` 交接（与 LCSwitcher 抽屉点击同一路径，宿主多任务模式下以多任务启动、已打开窗口走置顶/最小化），避免原 `livecontainer-launch` deepLink 被 LCSwitcher 快捷方式处理器截获后强制单任务切换；未安装 LCSwitcher 时回退原官方 deepLink 流程。
 5. **取消隐藏软件功能**：删除 `LGEntryStateHidden`、 `LGStateFor` 的 `isHidden` 判定、`LGEntry.hidden`、长按菜单「隐藏」、`hideEntry:` 与日志 hidden 计数；所有已安装应用始终在网格中显示。保留 `LGCountHidden` 变量声明以维持 `test_spaces.py` 切片终点不变。
+
+## 0.0.10 全局架构与线程安全自检（自检后推送编译）
+
+在不改变任何已确认 UI 行为的前提下，对 4009 行主源码做全量架构 + 并发审查与加固：
+
+**线程安全**
+1. `LGLog` 文件追加加 `@synchronized(LGLogLock())` 串行化，避免主线程与短时回调并发 seek/write 交错；`@synchronized` 可重入，无自死锁。
+2. 全局 `LGOverlays`（弱引用 NSHashTable）的所有读写统一经 `LGOverlayLock()` + `LGOverlaysSnapshot()` 快照；tab-switch hook 回调 `LGRefreshAllTabVisibility` 强制主线程执行并遍历快照，杜绝枚举期间 mount/detach 造成的 mid-enumeration mutation 与后台 UIKit 调用。
+3. 三个 swizzle 安装器中可能由 constructor 与轮询计时器并发进入的 `LGInstallTabSwitchHook` 加 `LGInstallLock()` 互斥，防止两次 `method_setImplementation` 把自身 replacement 误记为原 IMP 导致无限递归；`LGInstallNativeCustomizationHooks` 仅 constructor 同步调用一次，保持无锁并注明。
+4. `LGHaptics` 的 `startWithCompletionHandler` 回调改 weakSelf/strongSelf，与 `stoppedHandler`/`resetHandler` 内存语义一致。
+5. `presentAlert:retries:` 与 `handleSheetAction` 中 `dispatch_after` 改 weakSelf + `view.window` 检查，避免等待期间宿主 detach overlay 后仍向脱离窗口的控制器 present。
+
+**架构规范**
+6. `showSettings` 显式 `modalPresentationStyle = UIModalPresentationPageSheet`（`sheetPresentationController` 仅在 pageSheet/formSheet 下非 nil）并对 `presentation` 判空，保证单 detent 固定高度可靠生效。
+7. `scrollViewDidScroll` 增加 `self.spaces.count == 0` 防护，避免空数据源时 `(NSInteger)count-1` 下溢。
+8. 清理隐藏功能遗留死代码：`LGCountHidden`、`LGReadApps(BOOL includeHidden)` 死参数、`LGEntry.multitaskSpecified`/`classicMode` 死字段、`lastTitleScrollY` 死属性；同步调整 `scripts/test_spaces.py` 切片终点为 `static NSUInteger LGCountAmbiguous,`。
+
+**本地自检**：`scripts/lint.py` 通过；全部 CI 切片（test_regressions / test_icon_cache / test_haptics / test_spaces）提取与函数抽取断言通过；括号配对平衡；死符号清零；原生 hook 切片不引用外部锁。

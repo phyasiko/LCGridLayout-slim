@@ -6,7 +6,7 @@ import tempfile
 
 root = pathlib.Path(__file__).resolve().parent.parent
 source = (root / 'Sources/LCGridLayout.m').read_text()
-helpers = source[source.index('// Space records are immutable snapshots:'):source.index('static NSUInteger LGCountHidden,')]
+helpers = source[source.index('// Space records are immutable snapshots:'):source.index('static NSUInteger LGCountAmbiguous,')]
 fixture = r'''
 #import <Foundation/Foundation.h>
 #import <assert.h>
