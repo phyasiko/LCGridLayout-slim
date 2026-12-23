@@ -18,7 +18,7 @@ main() {
   # Every build gets a sequence number so old dylibs stay distinguishable.
   VERSION="$(tr -d '[:space:]' < VERSION 2>/dev/null || true)"
   [[ -n "$VERSION" ]] || { echo "BLOCKED: VERSION file is missing or empty."; exit 2; }
-  NAME="LCGridLayout_v${VERSION}"
+  NAME="LCGridLayout_v${VERSION}-slim"
   OUTPUT="$PROJECT_DIR/build/${NAME}.dylib"
   set -x
   xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" \

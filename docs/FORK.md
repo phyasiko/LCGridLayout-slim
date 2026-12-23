@@ -5,6 +5,39 @@ AGPL-3.0 第 5(a) 条要求衍生作品标注修改并给出日期。以下是�
 
 同步上游时不要删除本文件，也不要删掉 `.github/upstream-state.json`。
 
+## 1.1 — 交互、菜单与自动刷新（2026-12-23）
+
+基于 0.0.12（移除 `UIRefreshControl`、对齐多任务启动）继续迭代。版本号改为两段 `1.1`，
+产物文件名同步为 `LCGridLayout_v1.1-slim.dylib`；CI 与静态检查放宽为接受 `主.次` 或
+`主.次.修订`。
+
+- **宿主标题残留**：原生列表上滑后切回网格，宿主折叠的内联「App」标题会挂在导航栏中间。
+  网格模式下用 `NSMapTable` 记录并按原 `hidden`/`alpha` 精确抑制宿主标题（含 30–40pt
+  折叠中的大标题与 iOS 26 浮动标题胶囊），`applyMode`、布局、tab 可见性、每个同步 tick 与
+  `dealloc` 全链路维护；`layoutSpacesAligned:` 更新 `contentInset` 时保持
+  `contentOffset.y + contentInset.top` 的相对滚动距离，避免幻影偏移。网格自绘标题逻辑不变，
+  上滑到中间仍由 `lgUpdateTitleCollapse` 驱动。
+- **标题点击**：tap 与 0.45s 长按允许同时识别，单击立即切换；深色模式等外观变化后主动
+  detach/重挂宿主标题手势，并用「手势仍在 + hitTest 命中」校验避免误判 label 仍在屏。
+- **设置页滚动条**：`LGSheetController` 的滚动视图隐藏垂直指示条。
+- **长按菜单**：网格改为与原生列表一致的 `UIContextMenuInteraction` + `UIMenu`；保留网格原有
+  修改名称/更换图标/恢复/卸载，仅新增官方「打开数据文件夹」（`shareddocuments://`）与
+  「设置」两项。菜单标题用应用名。
+- **直接进官方设置**：不再切到原生列表。网格覆盖下后台定位/实例化宿主 banner，调用其
+  `@objc bannerDoubleTapped:` 推入 `LCAppSettingsView`，返回后自动恢复网格。
+- **触觉与选中态**：`loadView` 预热 Core Haptics，交互时同步脉冲、未就绪立即回退 UIKit；
+  按 HIG 分层（长按识别 0.35 / 拖动开始 0.70 / 落位 0.40），拖动 `Changed` 不震；菜单弹出
+  沿用系统 `UIContextMenuInteraction` 自带触感，不叠加自定义脉冲避免双震。`LGCell` 新增
+  按住（1.08×）与菜单态（1.05× 淡化），长按后持续保持到菜单关闭；Reduce Motion 下跳过
+  弹簧缩放只保留状态。
+- **自动刷新（事件驱动，非轮询）**：对 `Documents/Applications` 与 App Group 的
+  `LiveContainer/Applications` 建立 vnode `dispatch_source`；新 bundle 以
+  `LCAppInfo.plist` 的 `installationDate` + `Info.plist`/主可执行文件判定安装完成，每次写入
+  重置 0.6s 静默窗口，3s 超时兜底刷新一次后停止监听。
+- **卸载同步**：网格「卸载」优先复用宿主 banner 原生 `uninstall()`（其内调用
+  `delegate.removeApp`，同步 `SharedModel.apps`），避免原生列表残留已删行、再次卸载报错；
+  宿主菜单结构不匹配时回退本地确认 + 删除。文案仍为「卸载」，成功后不弹提示。
+
 ## 0.0.7 UI 回归修复（本地，未构建）
 
 用户反馈 0.0.7 上「原来的列表和搜索框在背景里面了」「主页图标还在那个地方」。
