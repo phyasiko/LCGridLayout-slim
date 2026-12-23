@@ -619,3 +619,41 @@ Menu {
 - 新增 `outsideDismiss` 透明点击层：面板 `viewDidAppear:` 时铺在窗口上，点标题栏/空白区域即 `closeTapped` 关闭；`viewLayoutSubviews` 保持铺满窗口并置顶，`viewWillDisappear:` 移除。
 - 原生模式分支底部的「取消」按钮保留。交互预览页同步删除面板头部的「完成」按钮（点遮罩/空白处收起）。
 - `VERSION` 提升到 0.0.8，推送 GitHub Actions 构建 dylib。
+
+## 0.0.8 架构修正（本地，未构建）：对齐官方导航行为 + 修复设置面板
+
+对照 LiveContainer 官方 `LCAppListView.swift` / `LCTabView.swift` 与真机截图，修正三处架构缺陷：
+
+1. **设置面板回归原生 `UISheetPresentationController`**：彻底移除 `outsideDismiss` window-level overlay。它把透明视图加到 `UIWindow` 并在 `viewDidLayoutSubviews` 反复 `bringSubviewToFront`，盖在 sheet 之上导致：控件与 detent 上拉手势全部被拦截（「无法设置、无法上拉」）、系统 dimming/knockout 背景被干扰（「强制白色遮罩」）。系统 sheet 本就支持点 dimming 区收起与拖 grabber 上拉，无需自建覆盖层。
+2. **底部悬浮 tab 栏语义**：`spacesPager.frame` 不再扣 `safe.bottom - 12` 裁切内容，改为占满整页高度；底部避让交给每个 `UICollectionView` 的 `contentInset.bottom`（由新增 `lgFloatingTabTopForHeight:safe:` 统一探测宿主 tab 胶囊顶边计算），`sectionInset.bottom` 归零。图标可完整滚过悬浮胶囊后方，与官方列表一致，不再「滑一半图标没了」。分页圆点定位同一 `tabTop`，消除散落的 `safe.bottom - 24 - 8` 魔数。
+3. **标题折叠配套官方**：官方 `.navigationTitle` 为默认大标题模式，上滑折叠为导航栏居中内联标题。新增 `inlineTitleLabel`（17pt Semibold 居中）与 `lgUpdateTitleCollapse`，按当前 collection 的 `contentOffset.y` 淡出大标题、淡入内联标题，两个标题都挂同一套点击/长按手势，入口始终可达。
+
+单一几何真源（`lgFloatingTabTopForHeight:safe:` / `lgNavButtonBottomInBar:`）、不自建 window 覆盖层、不重画宿主导航结构。本次仅本地源码，未编译、未推送。
+
+### 同轮补充：滚动热路径与交互网页
+
+- 滚动热路径不再遍历视图树：`lgTopInset` 把导航栏按钮行底边缓存到 `cachedNavButtonBottom`，`lgLayoutContentWithWidth:` 每布局次算一次 `cachedInlineCenterY`，`lgUpdateTitleCollapse` 只改 alpha / 命中开关；内联标题 frame 只在布局时写入。
+- `lgFloatingTabTopForHeight:safe:` 对 window 级 `UITabBar` 探测做 0.5s 节流（SwiftUI 自绘 tab bar 时避免每次布局遍历整个窗口）。
+- 交互网页 `LCGridLayout_interactive.html` 同步：新增居中内联标题 `.inline-title`（17px/600），`syncTitleScroll` 按 `y/52` 驱动大标题淡出上移、内联标题淡入，两个标题都挂 `data-title-hit`（点按切模式、长按开设置）。
+
+### 官方对照：滚动时没有导航/菜单栏遮罩
+
+- 复查 `LCAppListView.swift`：内容是单个 `ScrollView`，配 `.navigationTitle`（默认大标题）、4 个 `ToolbarItem`、`.searchable`；全项目仅有 `LCWebView.swift:368` 用到 `.glassEffect`，App 页无任何 `.overlay` / `.mask` / `LinearGradient` / `toolbarBackground` / `scrollEdgeAppearance` / `safeAreaInset` 自定义材质或遮罩。
+- 因此滚动时导航栏、tab 栏的表现全部由系统决定，插件与预览页都不应自己生成遮罩。
+- 交互预览页相应删除 `.pager` 的顶部/底部 `mask-image` 渐变（内容经过胶囊时被压暗渐隐），并收敛 `.lg-cap` / `.tabbar` 的大范围黑色外投影；玻璃胶囊本身的 `backdrop-filter` 保留（宿主自带材质）。
+
+### 修「深黑色导航栏」：内容层铺满整页（对齐官方 ScrollView）
+
+- 官方 `LCAppListView` 是一个铺满整页的 `ScrollView`，上滑后第一排内容从顶部玻璃胶囊后面朦胧透出；不存在一条固定的纯色导航栏带。
+- 旧实现把 `spacesPager.frame` 的 y 设为 `contentTop`（约 180pt），`panel` 上方 0..contentTop 只剩不透明背景色，折叠后就成了一条"深黑色导航栏"卡住，内容根本滚不到顶部胶囊后面。
+- 改为：`spacesPager.frame = (0, 0, w, h)` 铺满整页；`lgContentTop` 由 `lgLayoutContentWithWidth:` 计算，`layoutSpacesAligned:` 把它作为每个 `UICollectionView` 的 `contentInset.top`，`lgBottomInset` 作为 `contentInset.bottom`。内容起始位置不变（大标题下方），但上滑可完整经过顶部胶囊（系统 Liquid Glass 负责模糊）、下滑经过底部 tab 胶囊。
+- `loadView` 中把 `titleLabel`、`inlineTitleLabel`、`spaceControl` 提到 pager 之上，避免全屏 scroll view 吞掉标题手势和圆点点击。
+- 交互预览页同步：`.pager { inset: 0 }`，`.space` 的 `padding-top` 改用 `--content-top`；胶囊 `backdrop-filter` 保留。
+
+### 对齐官方 iOS 26 scroll edge effect（本地 → 编译）
+
+- 官方 `LCAppListView` 的渐变过渡是 iOS 26 系统 scroll edge effect（`.soft`）：沿整条顶边对滚动内容做极淡模糊并向页面底色融淡，让内容仍清晰、标题可读；WWDC25 明确要求移除工具栏后额外的背景/变暗效果以免干扰。
+- 网页：新增 `.edge-top` / `.edge-bottom`（`blur(4px)` + 极淡底色渐变，mask 向下衰减到 0），标题层级提到 25 保证清晰；内容层已铺满整页，滚到胶囊后面形成柔和过渡而非硬切。
+- 源码：新增 `topFadeView` / `bottomFadeView`（`CAGradientLayer`，颜色取 `systemGroupedBackgroundColor` 的 0→0.28 低 alpha，随外观刷新），放在 pager 之上、标题之下且不拦截触摸；既非白也非黑，不会出现外观跳变。
+- 设置面板：`outsideDismiss` 已移除，回归系统 `UISheetPresentationController`（点空白收起、可上拉、控件可操作、外观切换不跳变）。
+- 经自检后推送 CI 编译。

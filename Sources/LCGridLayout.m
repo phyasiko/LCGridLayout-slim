@@ -1088,7 +1088,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) UIUserInterfaceStyle appearance;
 @property(nonatomic, strong) UILabel *iconScaleLabel;
 @property(nonatomic, strong) UILabel *hapticStatus;
-@property(nonatomic, strong) UIView *outsideDismiss;
 // Native list mode shows a trimmed sheet: grid settings are meaningless while the
 // grid is not on screen, only the switch back matters.
 @property(nonatomic) BOOL nativeMode;
@@ -1108,6 +1107,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic, strong) UIView *dimView;
 @property(nonatomic, strong) UICollectionView *collection; // current space
 @property(nonatomic, strong) UIScrollView *spacesPager;
+@property(nonatomic, strong) UIView *topFadeView;
+@property(nonatomic, strong) UIView *bottomFadeView;
 @property(nonatomic, strong) UIPageControl *spaceControl;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, UICollectionView *> *spaceCollections;
 @property(nonatomic, strong) NSMutableSet<NSString *> *loadedSpaces;
@@ -1136,6 +1137,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 // host's large-title label and removed again when leaving the Apps tab.
 @property(nonatomic, strong) UITapGestureRecognizer *titleTap;
 @property(nonatomic, strong) UILongPressGestureRecognizer *titlePress;
+@property(nonatomic, strong) UILabel *inlineTitleLabel;
+@property(nonatomic, strong) UITapGestureRecognizer *inlineTitleTap;
+@property(nonatomic, strong) UILongPressGestureRecognizer *inlineTitlePress;
 @property(nonatomic, weak) UILabel *lgHostTitleLabel;
 @property(nonatomic, strong) UITapGestureRecognizer *lgHostTitleTap;
 @property(nonatomic, strong) UILongPressGestureRecognizer *lgHostTitlePress;
@@ -1167,6 +1171,16 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 // the host's own large title as possible: font/position are probed from it once
 // and the result is remembered so the first frame already matches.
 @property(nonatomic, strong) UILabel *titleLabel;
+@property(nonatomic) CGFloat lastTitleScrollY;
+@property(nonatomic) CGFloat lgBottomInset;
+@property(nonatomic) CGFloat lgContentTop;
+// Snapshot of the navigation bar's inline-title center, measured once per
+// layout pass. Scroll callbacks must not walk the navigation bar view tree.
+@property(nonatomic) CGFloat cachedInlineCenterY;
+@property(nonatomic) CFTimeInterval lastTabProbe;
+@property(nonatomic) CGFloat cachedTabTop;
+@property(nonatomic) BOOL cachedTabTopValid;
+@property(nonatomic) CGFloat cachedNavButtonBottom;
 @property(nonatomic) CFTimeInterval lastNativeTitleProbe;
 @property(nonatomic) CGRect cachedNativeTitleFrame;
 @property(nonatomic, strong) UIFont *cachedNativeTitleFont;
@@ -1207,6 +1221,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)lgRefreshRunningBadges;
 - (void)lgCloseEntry:(LGEntry *)entry;
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe;
+- (void)lgUpdateEdgeFades;
+- (CGFloat)lgFloatingTabTopForHeight:(CGFloat)h safe:(UIEdgeInsets)safe;
+- (void)lgUpdateTitleCollapse;
 - (void)lgAttachHostTitleGestures:(BOOL)attach;
 - (void)lgDetachHostTitleGestures;
 - (UILabel *)lgNativeInlineTitle;
@@ -1304,6 +1321,18 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     }
     self.titleLabel.textColor = UIColor.labelColor;
     [self.panel addSubview:self.titleLabel];
+    // Collapsed inline "App" title in the navigation bar: iOS 26's native list
+    // fades the large title out and brings a centered inline title in as you
+    // scroll. Mirror that with our own inline label so grid scrolling matches
+    // the host's own navigation-title collapse.
+    self.inlineTitleLabel = [UILabel new];
+    self.inlineTitleLabel.text = @"App";
+    self.inlineTitleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    self.inlineTitleLabel.textColor = UIColor.labelColor;
+    self.inlineTitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.inlineTitleLabel.hidden = YES;
+    self.inlineTitleLabel.alpha = 0;
+    [self.panel addSubview:self.inlineTitleLabel];
     self.cachedNativeTitleFrame = CGRectNull;   // nothing measured yet; drives the fast retry
     self.currentSpaceID = LGSessionSpaceID ?: LGHomeSpace;
     self.spaceCollections = [NSMutableDictionary new];
@@ -1316,6 +1345,18 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.spacesPager.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     self.spacesPager.delegate = self;
     [self.panel addSubview:self.spacesPager];
+    // iOS 26 scroll edge effect (.soft): a very faint fade of the scrolling
+    // content into the page background along the top/bottom edges, under the
+    // host's floating glass capsules. Uses the page's own background color at
+    // low alpha (never white or black), so it cannot cause an appearance jump.
+    self.topFadeView = [UIView new];
+    self.topFadeView.userInteractionEnabled = NO;
+    self.topFadeView.backgroundColor = UIColor.clearColor;
+    [self.panel addSubview:self.topFadeView];
+    self.bottomFadeView = [UIView new];
+    self.bottomFadeView.userInteractionEnabled = NO;
+    self.bottomFadeView.backgroundColor = UIColor.clearColor;
+    [self.panel addSubview:self.bottomFadeView];
     self.spaceControl = [UIPageControl new];
     self.spaceControl.pageIndicatorTintColor = UIColor.tertiaryLabelColor;
     self.spaceControl.currentPageIndicatorTintColor = UIColor.labelColor;
@@ -1326,6 +1367,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.spaceControl.accessibilityHint = @"主空间左右各最多两个空间；拖动图标到边缘可创建空间";
     [self.spaceControl addTarget:self action:@selector(spaceControlChanged:) forControlEvents:UIControlEventValueChanged];
     [self.panel addSubview:self.spaceControl];
+    // The pager covers the whole page now, so lift the title entry points and the
+    // dots back above it; otherwise the scroll view would swallow their touches.
+    [self.panel bringSubviewToFront:self.titleLabel];
+    [self.panel bringSubviewToFront:self.inlineTitleLabel];
+    [self.panel bringSubviewToFront:self.spaceControl];
     // The "App" title is the single entry point: tap switches layout, long press
     // opens settings. The old bottom-right blue switch button is gone; its two
     // gestures live here.
@@ -1337,6 +1383,14 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.titlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
     self.titlePress.minimumPressDuration = 0.45;
     [self.titleLabel addGestureRecognizer:self.titlePress];
+    self.inlineTitleLabel.userInteractionEnabled = YES;
+    self.inlineTitleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
+    self.inlineTitleLabel.accessibilityHint = @"点按切换原生列表 / 宫格，长按打开网格设置";
+    self.inlineTitleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleMode)];
+    [self.inlineTitleLabel addGestureRecognizer:self.inlineTitleTap];
+    self.inlineTitlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
+    self.inlineTitlePress.minimumPressDuration = 0.45;
+    [self.inlineTitleLabel addGestureRecognizer:self.inlineTitlePress];
     self.longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
     self.longPress.minimumPressDuration = 0.3;
     self.longPress.delegate = self;   // keep long press off the close badge
@@ -1444,6 +1498,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     UINavigationController *nav = self.navigationController;
     if (nav && !nav.navigationBarHidden && nav.navigationBar) {
         CGFloat bottom = [self lgNavButtonBottomInBar:nav.navigationBar];
+        self.cachedNavButtonBottom = bottom;
         // Native leaves ~22pt between the button row and the large title; the title
         // itself is drawn another 8pt lower, so 12 here lands on the same line.
         if (bottom > 0) return bottom + 12;
@@ -1562,6 +1617,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     // +13 puts the title exactly on the host's 119.333; with the host's font copied
     // over, the old "2pt too low" reading no longer applies.
     CGFloat contentTop = top + 13 + titleHeight + 6;
+    // Content starts below the large title via the collection's contentInset.top,
+    // not by cropping the pager frame at contentTop (that leaves a solid strip of
+    // panel background above the grid — a fake "black navigation bar").
+    self.lgContentTop = contentTop;
     // The title follows the host's own large title, which is the only value guaranteed
     // to match. The search field is NOT the anchor: on iOS 26 the host title sits at
     // 20pt while its search text starts at 16pt, so deriving the title x from the
@@ -1578,19 +1637,136 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     CGFloat titleMaxW = MAX(0, w - inset * 2);
     CGFloat titleW = MIN(titleMaxW, ceil([self.titleLabel sizeThatFits:CGSizeMake(titleMaxW, titleHeight)].width) + 4);
     self.titleLabel.frame = CGRectMake(inset, top + 13, titleW, titleHeight);
-    CGRect frame = CGRectMake(0, contentTop, w,
-        MAX(0, h - contentTop - safe.bottom - 12));
+    // The host is one full-page ScrollView with floating Liquid Glass capsules at
+    // both ends. Our pager therefore covers the entire page: icons scroll behind
+    // the top capsules (blurred into the same hazy transition as the native list)
+    // and behind the tab capsule at the bottom. contentInset.top reserves the
+    // large-title area; contentInset.bottom reserves the tab capsule tail.
+    // Cache the inline-title anchor once per layout: scroll callbacks read this
+    // cached value instead of walking the navigation bar view tree per frame.
+    CGFloat navBottom = self.cachedNavButtonBottom;
+    self.cachedInlineCenterY = navBottom > 0 ? (navBottom - 22) : (safe.top + 22);
+    self.inlineTitleLabel.frame = CGRectMake(0, self.cachedInlineCenterY - 22, w, 44);
+    CGFloat tabTop = [self lgFloatingTabTopForHeight:h safe:safe];
+    self.lgBottomInset = MAX(0, h - tabTop) + 24 /* dots */ + 16;
+    CGRect frame = CGRectMake(0, 0, w, h);
     BOOL resized = !CGSizeEqualToSize(self.spacesPager.bounds.size, frame.size);
     if (resized && self.draggingCell) [self finishSpaceDragCancelled:YES];
     self.spacesPager.frame = frame;
-    // 分页圆点贴在 tab 栏（安全区）上沿，而不是 grid 的底部：grid 的 frame 已经预留了
-    // safe.bottom + 12，再按 CGRectGetMaxY(frame) 摆会正好落进 tab 栏里被盖住。
-    CGFloat dotY = MAX(frame.origin.y, h - safe.bottom - 24 - 8);
+    CGFloat dotY = MAX(frame.origin.y, tabTop - 24 - 6);
     self.spaceControl.frame = CGRectMake(64, dotY, MAX(0, w - 128), 24);
+    // iOS 26 scroll edge effect (.soft), very faint: fade scrolling content into
+    // the page's own background along the top/bottom edges so it passes smoothly
+    // behind the host's floating glass capsules. Never white, never black — the
+    // color is the page background itself, so appearance changes cannot jump.
+    CGFloat topFadeH = MIN(132, h * 0.2);
+    CGFloat bottomFadeH = MIN(120, h * 0.18);
+    self.topFadeView.frame = CGRectMake(0, 0, w, topFadeH);
+    self.bottomFadeView.frame = CGRectMake(0, h - bottomFadeH, w, bottomFadeH);
+    [self lgUpdateEdgeFades];
     [self layoutSpacesAligned:resized];
+    [self lgUpdateTitleCollapse];
     if (!self.loggedLayout && self.view.window) {
         self.loggedLayout = YES;
         LGLog([NSString stringWithFormat:@"Layout top=%.0f grid=%@", top, NSStringFromCGRect(frame)]);
+    }
+}
+
+// Top edge of the host's floating tab capsule, in panel coordinates. Prefer the
+// real UITabBar frame; fall back to the bottom safe-area line plus a capsule
+// height when SwiftUI renders the tab bar without a UIKit UITabBar.
+- (CGFloat)lgFloatingTabTopForHeight:(CGFloat)h safe:(UIEdgeInsets)safe {
+    // Throttled: when the host tab bar is SwiftUI-drawn there is no UITabBar to
+    // cache, so an unthrottled probe would walk the entire window on every layout.
+    CGFloat capsule = (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) ? 64 : 56;
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - self.lastTabProbe < 0.5) {
+        return self.cachedTabTopValid ? self.cachedTabTop : (h - safe.bottom - capsule);
+    }
+    self.lastTabProbe = now;
+    UITabBar *bar = self.cachedTabBar;
+    if (!bar || !bar.window) {
+        bar = [self lgTabBarIn:self.view.window];
+        if (bar) self.cachedTabBar = bar;
+    }
+    if (bar && bar.window && !bar.hidden && bar.alpha > 0.1) {
+        CGRect rect = [bar convertRect:bar.bounds toView:self.panel];
+        if (rect.size.height > 20 && CGRectGetMinY(rect) > h * 0.6 && CGRectGetMinY(rect) < h) {
+            self.cachedTabTop = CGRectGetMinY(rect);
+            self.cachedTabTopValid = YES;
+            return self.cachedTabTop;
+        }
+    }
+    self.cachedTabTopValid = NO;
+    return h - safe.bottom - capsule;
+}
+
+// Mirror the host's large-title collapse (LCAppListView uses .navigationTitle
+// in its default large mode): as the grid scrolls down, fade the large "App"
+// title out and fade a centered inline "App" title into the navigation bar.
+// Both carry the same tap/long-press gestures, so the entry point never moves
+// out of reach and never interferes with the host's own navigation bar.
+- (void)lgUpdateTitleCollapse {
+    if (self.nativeMode) {
+        self.titleLabel.alpha = 1;
+        self.titleLabel.transform = CGAffineTransformIdentity;
+        self.titleLabel.userInteractionEnabled = YES;
+        self.inlineTitleLabel.hidden = YES;
+        self.inlineTitleLabel.alpha = 0;
+        self.inlineTitleLabel.userInteractionEnabled = NO;
+        return;
+    }
+    UICollectionView *collection = self.spaceCollections[self.currentSpaceID];
+    CGFloat y = collection ? collection.contentOffset.y : 0;
+    self.lastTitleScrollY = y;
+    CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
+    CGFloat threshold = MAX(28, titleHeight + 12);
+    CGFloat p = MIN(1, MAX(0, y / threshold));
+    self.titleLabel.alpha = 1 - p;
+    self.titleLabel.transform = CGAffineTransformMakeTranslation(0, -p * 16);
+    self.titleLabel.userInteractionEnabled = p < 0.5;
+
+    // Frame is positioned once per layout pass (lgLayoutContentWithWidth:); the
+    // scroll callback only drives the fade so no geometry walks happen per frame.
+    self.inlineTitleLabel.alpha = p;
+    self.inlineTitleLabel.hidden = p <= 0.01;
+    self.inlineTitleLabel.userInteractionEnabled = p >= 0.5;
+}
+
+// Faint scroll-edge fade into the page background. CAGradientLayer with resolved
+// dynamic colors refreshed on every appearance/layout pass: the gradient is the
+// page's own systemGroupedBackgroundColor at low alpha (0 -> 0.28), so it stays
+// invisible against the background and never flashes white or black when the
+// user switches appearance in the settings sheet.
+- (void)lgUpdateEdgeFades {
+    UIColor *dynamic = UIColor.systemGroupedBackgroundColor;
+    UIColor *resolved = [dynamic resolvedColorWithTraitCollection:self.traitCollection];
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    if (![resolved getRed:&r green:&g blue:&b alpha:&a]) {
+        [resolved getWhite:&r alpha:&a];
+        g = b = r;
+    }
+    UIColor *opaque = [UIColor colorWithRed:r green:g blue:b alpha:1];
+    NSArray *colors = @[
+        (__bridge id)[opaque colorWithAlphaComponent:0.28].CGColor,
+        (__bridge id)[opaque colorWithAlphaComponent:0.0].CGColor,
+    ];
+    for (UIView *view in @[self.topFadeView, self.bottomFadeView]) {
+        CAGradientLayer *grad = view.layer.sublayers.firstObject;
+        if (![grad isKindOfClass:CAGradientLayer.class]) {
+            grad = [CAGradientLayer layer];
+            [view.layer addSublayer:grad];
+        }
+        grad.frame = view.bounds;
+        grad.colors = colors;
+        grad.locations = @[@0, @1];
+        if (view == self.topFadeView) {
+            grad.startPoint = CGPointMake(0.5, 0);
+            grad.endPoint = CGPointMake(0.5, 1);
+        } else {
+            grad.startPoint = CGPointMake(0.5, 1);
+            grad.endPoint = CGPointMake(0.5, 0);
+        }
     }
 }
 
@@ -1755,6 +1931,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             self.collection = self.spaceCollections[self.currentSpaceID];
         }
         self.spaceControl.currentPage = index;
+    } else if ([scrollView isKindOfClass:UICollectionView.class]) {
+        [self lgUpdateTitleCollapse];
     }
 }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
@@ -1820,6 +1998,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     else [self lgAttachHostTitleGestures:NO];
     [self lgSuppressNativeSearch:!self.nativeMode];
     [self lgFreezeHostContent:!self.nativeMode];
+    [self lgUpdateTitleCollapse];
     LGSessionNativeMode = self.nativeMode;
 }
 - (void)updateIconLayout {
@@ -1832,6 +2011,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)applyAppearance {
     self.overrideUserInterfaceStyle = LGPreferredAppearance();
     self.presentedViewController.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
+    [self lgUpdateEdgeFades];
     [self syncIconAppearance];
 }
 - (void)showNative { [self.view endEditing:YES]; self.nativeMode = YES; self.loggedLayout = NO; self.lastNativeTitleProbe = 0; [self applyMode]; }
@@ -2492,7 +2672,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     UICollectionViewFlowLayout *layout = [UICollectionViewFlowLayout new];
     layout.minimumInteritemSpacing = 0;
     layout.minimumLineSpacing = 16;
-    layout.sectionInset = UIEdgeInsetsMake(10, 16, 28, 16);
+    // Bottom tail lives in contentInset (set in layoutSpacesAligned:) so it can
+    // track the floating tab bar; sectionInset only provides the top/side gutter.
+    layout.sectionInset = UIEdgeInsetsMake(10, 16, 0, 16);
     UICollectionView *collection = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
     collection.accessibilityIdentifier = spaceID;
     collection.backgroundColor = UIColor.clearColor;
@@ -2555,10 +2737,13 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     if (self.layingOutSpaces) return;
     self.layingOutSpaces = YES;
     CGSize size = self.spacesPager.bounds.size;
+    UIEdgeInsets tail = UIEdgeInsetsMake(self.lgContentTop, 0, self.lgBottomInset, 0);
     for (NSUInteger i = 0; i < self.displaySpaceIDs.count; i++) {
         UICollectionView *collection = self.spaceCollections[self.displaySpaceIDs[i]];
         BOOL resized = !CGSizeEqualToSize(collection.bounds.size, size);
         collection.frame = CGRectMake(i * size.width, 0, size.width, size.height);
+        collection.contentInset = tail;
+        collection.scrollIndicatorInsets = tail;
         if (resized) [collection.collectionViewLayout invalidateLayout];
     }
     self.spacesPager.contentSize = CGSizeMake(size.width * self.displaySpaceIDs.count, size.height);
@@ -3700,41 +3885,10 @@ __attribute__((constructor)) static void LGInitialize(void) {
     return row;
 }
 
-// The settings sheet has no 完成 button: tapping the empty area around the
-// sheet closes it. The system sheet only occupies the lower part of the screen;
-// a transparent overlay covering the dimmed area above/around it does the
-// dismissal (drag-to-dismiss still works too).
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    [self installOutsideDismiss];
-}
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    if (self.outsideDismiss && self.view.window) {
-        self.outsideDismiss.frame = self.view.window.bounds;
-        [self.view.window bringSubviewToFront:self.outsideDismiss];
-    }
-}
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    [self.outsideDismiss removeFromSuperview];
-    self.outsideDismiss = nil;
-}
-- (void)installOutsideDismiss {
-    if (self.outsideDismiss) return;
-    UIWindow *window = self.view.window;
-    if (!window) return;
-    UIView *overlay = [UIView new];
-    overlay.backgroundColor = UIColor.clearColor;
-    overlay.frame = window.bounds;
-    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    overlay.userInteractionEnabled = YES;
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeTapped)];
-    tap.cancelsTouchesInView = NO;
-    [overlay addGestureRecognizer:tap];
-    self.outsideDismiss = overlay;
-    [window addSubview:overlay];
-}
+// No 完成 button and no custom window overlay: UISheetPresentationController
+// already dismisses on tapping the dimmed area and dragging the grabber. Adding a
+// window-level overlay above the presentation broke hit-testing (blocking both the
+// controls and the detent pan) and interfered with the sheet's backdrop dimming.
 
 - (UIView *)rowWithTitle:(NSString *)title control:(UIView *)control {
     UIView *row = [UIView new];
