@@ -19,7 +19,8 @@ def extract(start):
         end += 1
     return source[begin:end]
 
-cache = source[source.index('#pragma mark - Final rendered icon cache'):source.index('#pragma mark - Settings sheet')]
+cache_section = source[source.index('#pragma mark - Final rendered icon cache'):]
+cache = cache_section[:cache_section.index('#pragma mark - Settings sheet')]
 entry = source[source.index('@interface LGEntry'):source.index('static NSString *LGCustomizationKey')]
 pipeline = '\n'.join(extract(name) for name in [
     '- (NSString *)iconKeyForEntry:', '- (void)configureIconForEntry:',
