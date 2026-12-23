@@ -19,8 +19,12 @@ def extract(start):
         end += 1
     return source[begin:end]
 
-cache_section = source[source.index('#pragma mark - Final rendered icon cache'):]
-cache = cache_section[:cache_section.index('#pragma mark - Settings sheet')]
+# The cache block ends where the next unrelated view class (LGPassView) begins.
+# Stop at the first Settings sheet pragma only to bound the slice; then trim
+# everything from LGPassView onward, which is not part of the cache test.
+cache_begin = source.index('#pragma mark - Final rendered icon cache')
+cache_end = source.index('@interface LGPassView : UIView', cache_begin)
+cache = source[cache_begin:cache_end]
 entry = source[source.index('@interface LGEntry'):source.index('static NSString *LGCustomizationKey')]
 pipeline = '\n'.join(extract(name) for name in [
     '- (NSString *)iconKeyForEntry:', '- (void)configureIconForEntry:',
