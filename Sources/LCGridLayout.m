@@ -796,6 +796,15 @@ static void LGTrimRenderedIcons(NSURL *directory, NSUInteger maxFiles, unsigned 
 }
 @end
 
+@interface LGPassView : UIView
+@end
+@implementation LGPassView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return hit == self ? nil : hit;
+}
+@end
+
 // LiveContainer 3.8.x can show its own search field in the navigation area.
 // The grid has no search bar of its own any more; the host's field (and its
 // translucent glass capsule) used to draw over the grid, so it is hidden while
@@ -814,14 +823,6 @@ static void LGCollectSearchBars(UIView *view, UIView *skip, NSMutableArray<UIVie
     for (UIView *sub in view.subviews) LGCollectSearchBars(sub, skip, result);
 }
 
-@interface LGPassView : UIView
-@end
-@implementation LGPassView
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *hit = [super hitTest:point withEvent:event];
-    return hit == self ? nil : hit;
-}
-@end
 
 // Running state. LC exposes the container owner as a URL scheme; a non-empty answer
 // means some LiveContainer instance is holding that container, i.e. the guest is up.
