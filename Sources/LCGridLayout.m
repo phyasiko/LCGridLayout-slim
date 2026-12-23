@@ -1208,6 +1208,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)updateIconLayout;
 - (BOOL)lgContainerExists:(LGEntry *)entry;
 - (void)lgLaunchEntry:(LGEntry *)entry;
+- (BOOL)lgShouldLaunchInMultitask:(LGEntry *)entry;
+- (BOOL)lgLaunchMultitaskDirectly:(LGEntry *)entry;
 - (BOOL)lgLaunchViaLCSwitcher:(LGEntry *)entry;
 - (BOOL)lgLaunchViaHostAPI:(LGEntry *)entry;
 - (BOOL)lgHandleRunningGuest:(LGEntry *)entry;
@@ -2042,7 +2044,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     // Keep the icon cache: clearing it forced every icon to be regenerated on each
     // tab switch, which is what made returning to this page stall for ~1s.
     [self filter];
-    for (UICollectionView *collection in self.spaceCollections.allValues) [collection.refreshControl endRefreshing];
     // Log on change only: a rescan runs on every tab return and the line was printed
     // dozens of times a minute, burying anything useful.
     NSUInteger total = all.count + LGCountAmbiguous + LGCountDamaged;
@@ -2410,13 +2411,50 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     return accepted;
 }
 
-// When oilycn/LCSwitcher is installed it owns the multitask vs. single-task
-// decision. Our old livecontainer-launch deepLink was intercepted by LCSwitcher's
-// desktop-shortcut handler, which forces a single-task container switch even when
-// the host is in multitask mode. Handing off to LCSwitcher's own
-// +presentTransitionAndSwitchToApp: uses the exact same path as tapping an app in
-// LCSwitcher's drawer, so multitask launches stay multitask and already-open
-// windows are raised/minimized instead of crashing on a duplicate scene.
+// Mirror LCAppModel.shouldLaunchInMultitaskMode (the host's own decision):
+// a per-app "yes" always launches a multitask window; "no" never does; "default"
+// follows the global LCLaunchInMultitaskMode switch. Classic-mode apps (classicMode
+// != 0) are forced to single task by the host. LCSwitcher's
+// +presentTransitionAndSwitchToApp: takes a single-task branch whenever
+// gIsMultitaskHostMode == NO (i.e. launching the first app from the home grid,
+// before any multitask window exists), which deadlocks the user's "system
+// multitask is on" setup. So when the host wants multitask we call its own
+// +launchMultitaskGuestApp: directly — the exact entry runApp and LCSwitcher's
+// multitask branch both use, with no openURL for LCSwitcher's desktop-shortcut
+// hook to intercept.
+- (BOOL)lgShouldLaunchInMultitask:(LGEntry *)entry {
+    NSDictionary *meta = LGPlist([entry.url URLByAppendingPathComponent:@"LCAppInfo.plist"]);
+    if ([meta[@"classicMode"] integerValue] != 0) return NO;
+    NSInteger spec = [meta[@"MultitaskSpecified"] integerValue]; // 0 default / 1 no / 2 yes
+    if (spec == 1) return NO;
+    if (spec == 2) return YES;
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"LCLaunchInMultitaskMode"];
+}
+
+- (BOOL)lgLaunchMultitaskDirectly:(LGEntry *)entry {
+    Class lcUtils = NSClassFromString(@"LCUtils");
+    SEL sel = NSSelectorFromString(@"launchMultitaskGuestApp:completionHandler:");
+    if (!lcUtils || ![lcUtils respondsToSelector:sel]) return NO;
+    // Only for apps that already have a data container. A brand-new app has no
+    // LCDataUUID yet; runApp creates it on the deepLink path (calling this with a
+    // nil dataUUID crashed AppSceneViewController with "insert nil object").
+    if (entry.container.length == 0 || ![self lgContainerExists:entry]) return NO;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:entry.folder ?: @"" forKey:@"selected"];
+    [ud setObject:entry.container forKey:@"selectedContainer"];
+    NSString *displayName = entry.name ?: entry.folder ?: @"";
+    @try {
+        ((void (*)(id, SEL, NSString *, id))objc_msgSend)(lcUtils, sel, displayName, nil);
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+    LGLog([NSString stringWithFormat:@"Launched %@ via host LCUtils.launchMultitaskGuestApp (multitask)", entry.folder]);
+    return YES;
+}
+
+// When oilycn/LCSwitcher is installed, hand single-task launches to its own
+// +presentTransitionAndSwitchToApp: so switching is consistent with its drawer.
+// Multitask launches are handled earlier by lgLaunchMultitaskDirectly:.
 - (BOOL)lgLaunchViaLCSwitcher:(LGEntry *)entry {
     Class switcher = NSClassFromString(@"LCSwitcher");
     SEL switchSel = NSSelectorFromString(@"presentTransitionAndSwitchToApp:completion:");
@@ -2454,10 +2492,24 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.lastLaunchTime = now;
     [self.view endEditing:YES];
 
-    // LCSwitcher, when present, is the single authority for launching and for
-    // raising/minimizing already-open windows; let it handle those before our own
-    // running-guest guard or the native deepLink, which would conflict with it.
-    if ([self lgLaunchViaLCSwitcher:entry]) return;
+    // Multitask launches follow the host's own shouldLaunchInMultitaskMode
+    // decision and call LCUtils.launchMultitaskGuestApp directly — the same path
+    // LCAppModel.runApp takes, so the first app launched from the grid actually
+    // creates a multitask window that shows up in LCSwitcher's sidebar and stays
+    // alive in the background. Do this before LCSwitcher's handoff, whose
+    // +presentTransitionAndSwitchToApp: falls into a single-task branch whenever
+    // gIsMultitaskHostMode == NO (no multitask window yet), which otherwise
+    // deadlocks the user's "system multitask on" setup.
+    BOOL wantsMultitask = [self lgShouldLaunchInMultitask:entry];
+    if (wantsMultitask && [self lgLaunchMultitaskDirectly:entry]) return;
+
+    // LCSwitcher, when present, handles single-task launches and
+    // raising/minimizing already-open windows consistently with its drawer.
+    // Skip it when the host wants multitask: if the direct path above could not
+    // run (e.g. a brand-new app with no container yet), let the native deepLink
+    // below reach runApp, which creates the container and keeps the multitask
+    // decision instead of LCSwitcher forcing a single-task switch.
+    if (!wantsMultitask && [self lgLaunchViaLCSwitcher:entry]) return;
 
     // Never start a guest that is already running: the new scene makes
     // AppSceneViewController.setUpAppPresenter resolve an invalid pid and
@@ -2733,9 +2785,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     collection.dataSource = self;
     collection.delegate = self;
     [collection registerClass:LGCell.class forCellWithReuseIdentifier:@"App"];
-    UIRefreshControl *refresh = [UIRefreshControl new];
-    [refresh addTarget:self action:@selector(refresh) forControlEvents:UIControlEventValueChanged];
-    collection.refreshControl = refresh;
+    // No UIRefreshControl: a pull-to-refresh control mutates contentInset.top and
+    // calls [self refresh] -> rebuildSpaces -> layoutSpacesAligned mid-gesture, which
+    // fights our contentInset.top and title-collapse math and makes the grid jump
+    // (the "App" title landing on top of the first icon row). This is a local app
+    // grid with no remote source, so keep only native elastic bounce.
     UILabel *empty = [UILabel new];
     empty.text = @"此空间暂无可显示的应用";
     empty.numberOfLines = 0;

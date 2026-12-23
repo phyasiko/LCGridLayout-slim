@@ -698,3 +698,10 @@ macOS CI `Build dylib` 报 5 个编译错误，均为 0.0.9 移除隐藏功能 /
 - 核对 70 个 static 函数与 29 个 static 变量定义完整性、CI 全部切片、括号配对、死符号清零。
 
 自检：`scripts/lint.py` 通过；全部切片与死代码断言 PASS。
+
+## 0.0.12 修复下拉刷新错乱 + 从宫格启动进不了多任务
+
+1. **下拉刷新 UI 弹上去/错乱**：`newSpaceCollection` 给每个 collection 挂了 `UIRefreshControl`，下拉触发 `refresh` → `rebuildSpaces` → `layoutSpacesAligned`，同时刷新控件改写 `contentInset.top`，与手动 `contentInset.top = lgContentTop` / `lgUpdateTitleCollapse` 争抢，导致内容弹跳、「App」大标题压到第一排图标。本地应用宫格无远程数据源，移除 `UIRefreshControl` 与 `endRefreshing`，仅保留原生 `alwaysBounceVertical` 弹性回弹。
+2. **系统开了多任务但从宫格点开仍单任务、不进 LCSwitcher 侧边栏**：`lgLaunchViaLCSwitcher:` 调 `+presentTransitionAndSwitchToApp:`，该方法在 `gIsMultitaskHostMode == NO`（从宿主主页点开、尚无多任务窗口）时走单任务 `dispatchSwitchToApp:`，永远建不出第一个多任务窗口，形成死锁。新增 `lgShouldLaunchInMultitask:`（对齐 `LCAppModel.shouldLaunchInMultitaskMode`：`MultitaskSpecified` 与 `LCLaunchInMultitaskMode`，`classicMode != 0` 强制单任务）与 `lgLaunchMultitaskDirectly:`（写 `selected`/`selectedContainer` 后直接调宿主 `+[LCUtils launchMultitaskGuestApp:completionHandler:]`，与官方 runApp 同一入口，不经 openURL 故不被 LCSwitcher 桌面快捷方式 hook 拦截；仅在已有容器时调用，避免新 app nil dataUUID 崩溃，否则落回官方 deepLink 由 runApp 建容器）。多任务启动优先于 LCSwitcher 单任务接管。
+
+自检：`scripts/lint.py` 通过；全部 CI 切片、括号配对、死代码与新符号核查 PASS。
