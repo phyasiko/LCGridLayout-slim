@@ -277,15 +277,6 @@ static void LCSaveSharedConfigDict(NSDictionary *updates) {
     [[NSNotificationCenter defaultCenter] postNotificationName:LCSwitcherConfigDidChangeNotification object:nil];
 }
 
-static BOOL LCSharedPreferMultitaskFullscreen(void) {
-    NSNumber *n = LCLoadSharedConfig()[@"preferMultitaskFullscreen"];
-    if ([n isKindOfClass:[NSNumber class]]) {
-        return n.boolValue;
-    }
-    return NO;
-}
-
-
 static NSArray<NSString *> *LCSharedPinnedFolders(void) {
     NSArray *arr = LCLoadSharedConfig()[@"pinnedFolders"];
     return [arr isKindOfClass:[NSArray class]] ? arr : @[];
@@ -1332,7 +1323,6 @@ static void LCApplyScreenScaleNow(void) {
 @property (nonatomic, copy, nullable) void (^onChangeScreenScale)(CGFloat scale);
 @property (nonatomic, copy, nullable) void (^onToggleLayoutMode)(void);
 @property (nonatomic, copy, nullable) void (^onLongPressLayout)(void);
-@property (nonatomic, copy, nullable) void (^onToggleTrueFullscreen)(void);
 @property (nonatomic, copy, nullable) void (^onOpenSettings)(void);
 @property (nonatomic, copy, nullable) void (^onClose)(void);
 @property (nonatomic, copy, nullable) void (^onUserInteraction)(void);
@@ -1343,7 +1333,6 @@ static void LCApplyScreenScaleNow(void) {
 - (void)setAutoRotateRowHidden:(BOOL)hidden;
 - (void)setScreenScale:(CGFloat)scale;
 - (void)setGridModeActive:(BOOL)active;
-- (void)setTrueFullscreenActive:(BOOL)active;
 
 @end
 
@@ -1363,8 +1352,6 @@ static void LCApplyScreenScaleNow(void) {
     UIButton *_scaleActionButton;
     UILabel *_scaleActionTitleLabel;
     UIButton *_layoutModeButton;
-    UIButton *_fullscreenActionButton;
-    UILabel *_fullscreenActionTitleLabel;
     UIButton *_rotateActionButton;
     UILabel *_rotateActionTitleLabel;
     UIButton *_settingsActionButton;
@@ -1690,20 +1677,6 @@ static void LCApplyScreenScaleNow(void) {
                                                            action:@selector(handleToggleScalePopover)];
     [_bottomButtonsStack addArrangedSubview:_scaleActionButton];
 
-    _fullscreenActionButton = [self createBottomActionButtonWithSymbol:@"viewfinder"
-                                                                 title:@"全屏"
-                                                                 tint:[UIColor colorWithRed:1.0 green:0.76 blue:0.35 alpha:1.0]
-                                                            titleLabel:&_fullscreenActionTitleLabel
-                                                                action:@selector(handleTrueFullscreenTapped)];
-    [_bottomButtonsStack addArrangedSubview:_fullscreenActionButton];
-
-    _rotateActionButton = [self createBottomActionButtonWithSymbol:@"rotate.right.fill"
-                                                             title:@"旋转"
-                                                             tint:[UIColor colorWithRed:0.50 green:0.90 blue:0.62 alpha:1.0]
-                                                        titleLabel:&_rotateActionTitleLabel
-                                                            action:@selector(handleRotateButtonTapped)];
-    [_bottomButtonsStack addArrangedSubview:_rotateActionButton];
-
     _layoutModeButton = [self createBottomActionButtonWithSymbol:@"square.grid.2x2.fill"
                                                              title:@"网格模式"
                                                              tint:[UIColor colorWithRed:0.78 green:0.84 blue:1.0 alpha:1.0]
@@ -1714,6 +1687,13 @@ static void LCApplyScreenScaleNow(void) {
     [_layoutModeButton addGestureRecognizer:layoutLP];
     _settingsActionButton = _layoutModeButton;
     [_bottomButtonsStack addArrangedSubview:_layoutModeButton];
+
+    _rotateActionButton = [self createBottomActionButtonWithSymbol:@"rotate.right.fill"
+                                                             title:@"旋转"
+                                                             tint:[UIColor colorWithRed:0.50 green:0.90 blue:0.62 alpha:1.0]
+                                                        titleLabel:&_rotateActionTitleLabel
+                                                            action:@selector(handleRotateButtonTapped)];
+    [_bottomButtonsStack addArrangedSubview:_rotateActionButton];
 }
 
 - (void)handleOpenSettingsTapped {
@@ -1763,23 +1743,12 @@ static void LCApplyScreenScaleNow(void) {
 
 - (void)setAutoRotateRowHidden:(BOOL)hidden {
     _rotateActionButton.hidden = hidden;
-    _fullscreenActionButton.hidden = !hidden;
 }
 
 - (void)handleHomeLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
     if (self.onUserInteraction) self.onUserInteraction();
     if (self.onLongPressHome) self.onLongPressHome();
-}
-
-- (void)handleTrueFullscreenTapped {
-    if (self.onUserInteraction) self.onUserInteraction();
-    if (self.onToggleTrueFullscreen) self.onToggleTrueFullscreen();
-}
-
-- (void)setTrueFullscreenActive:(BOOL)active {
-    _fullscreenActionButton.backgroundColor = active ? [[UIColor systemOrangeColor] colorWithAlphaComponent:0.30] : [UIColor clearColor];
-    _fullscreenActionTitleLabel.text = active ? @"退出全屏" : @"全屏";
 }
 
 - (void)setGridModeActive:(BOOL)active {
@@ -2988,12 +2957,6 @@ static void LCPresentBeadSettingsSheet(void) {
         [weakSelf setDrawerOpen:NO animated:YES];
         [weakSelf closeAllMultitaskProcesses];
     };
-    self.drawerView.onToggleTrueFullscreen = ^{
-        UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-        [feedback impactOccurred];
-        BOOL active = [weakSelf toggleActiveMultitaskTrueFullscreen];
-        [weakSelf.drawerView setTrueFullscreenActive:active];
-    };
     self.drawerView.onOpenSettings = ^{
         UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [feedback impactOccurred];
@@ -3412,7 +3375,6 @@ static void LCPresentBeadSettingsSheet(void) {
     }
     [self.drawerView setScreenScale:currentScale];
     [self.drawerView setGridModeActive:[LCSwitcher isGridLayoutModeActive]];
-    [self.drawerView setTrueFullscreenActive:[self isActiveMultitaskTrueFullscreen]];
     [self.drawerView reloadWithApps:apps runningFolder:runningFolder foregroundUUID:foregroundUUID runningUUIDs:runningUUIDs];
 }
 
@@ -5330,21 +5292,9 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                     LCHideLCMultitaskDockWindow(dockMgr);
                 }
                 LCActivateMultitaskHostSwitcherIfNeeded(YES);
-                // 若用户持久化开启了全局完全全屏（preferMultitaskFullscreen），重启 LC 后自动恢复全屏状态
                 BOOL collapsed = NO;
                 @try { collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue]; } @catch (__unused NSException *e) {}
-                BOOL preferFullscreen = LCSharedPreferMultitaskFullscreen();
-                if (dockMgr && preferFullscreen && !collapsed) {
-                    SEL toggleSel = NSSelectorFromString(@"toggleDockCollapse");
-                    if ([dockMgr respondsToSelector:toggleSel]) {
-                        [dockMgr performSelector:toggleSel];
-                        collapsed = YES;
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            LCHideLCMultitaskDockWindow(dockMgr);
-                        });
-                    }
-                }
-                if ((collapsed || preferFullscreen) && deepSync) {
+                if (collapsed && deepSync) {
                     LCSwitcher *mgr = [LCSwitcher sharedManager];
                     for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
                         @try {

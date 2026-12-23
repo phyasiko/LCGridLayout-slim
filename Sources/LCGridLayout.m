@@ -1266,6 +1266,8 @@ NSString *const LGSharedSettingsDidChangeNotification = @"LGSharedSettingsDidCha
 @property(nonatomic) CFTimeInterval lastNativeTitleProbe;
 @property(nonatomic) CGRect cachedNativeTitleFrame;
 @property(nonatomic, strong) UIFont *cachedNativeTitleFont;
+@property(nonatomic, copy) NSString *lastSavedTitleFontKey;
+@property(nonatomic) CGFloat lastSavedTitleX;
 @property(nonatomic, strong) UIImageView *backgroundView;
 @property(nonatomic, strong) UIView *dimView;
 @property(nonatomic, strong) UICollectionView *collection; // current space
@@ -1324,6 +1326,7 @@ NSString *const LGSharedSettingsDidChangeNotification = @"LGSharedSettingsDidCha
 @property(nonatomic, strong) NSHashTable<UILabel *> *suppressedHostInlineTitles;
 @property(nonatomic, strong) NSMapTable<UILabel *, NSArray<NSNumber *> *> *suppressedHostInlineStates;
 @property(nonatomic) CFTimeInterval lastSuppressTime;
+@property(nonatomic) CFTimeInterval lastHostTitleSuppress;
 // Event-driven app directory watch (no polling): a vnode source on the two
 // Applications roots fires when LiveContainer installs, replaces or deletes an
 // app, and triggers one coalesced refresh.
@@ -1358,7 +1361,6 @@ NSString *const LGSharedSettingsDidChangeNotification = @"LGSharedSettingsDidCha
 - (BOOL)lgViewOnScreen:(UIView *)view;
 @property(nonatomic) CFTimeInterval lastLaunchTime;
 @property(nonatomic) CFTimeInterval lastTabCheck;
-@property(nonatomic) CFTimeInterval leftAppsAt;
 @property(nonatomic) BOOL loggedLayout;
 @property(nonatomic) BOOL onAppsTab;
 @property(nonatomic, weak) UITabBar *cachedTabBar;
@@ -1493,6 +1495,16 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 // original hidden/alpha on the native list.
 - (void)lgSuppressHostInlineTitle:(BOOL)suppress {
     if (suppress) {
+        // Skip the whole-window scan while a previously suppressed label is still
+        // mounted: the 0.1s sync tick and every layout pass would otherwise walk
+        // the SwiftUI view tree, which is what made tab switches stutter.
+        BOOL hasLive = NO;
+        for (UILabel *label in self.suppressedHostInlineTitles.allObjects) {
+            if (label.window) { hasLive = YES; break; }
+        }
+        CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+        if (hasLive && now - self.lastHostTitleSuppress < 0.4) return;
+        self.lastHostTitleSuppress = now;
         for (UILabel *label in [self lgHostInlineTitleCandidates]) {
             if (![self.suppressedHostInlineStates objectForKey:label]) {
                 [self.suppressedHostInlineStates setObject:@[@(label.hidden), @(label.alpha)] forKey:label];
@@ -1572,6 +1584,8 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [self.panel addSubview:self.inlineTitleLabel];
     self.cachedNativeTitleFrame = CGRectNull;
     self.lastNativeTitleProbe = 0;
+    self.lastSavedTitleFontKey = nil;
+    self.lastSavedTitleX = -1;
     self.currentSpaceID = LGSessionSpaceID ?: LGHomeSpace;
     self.spaceCollections = [NSMutableDictionary new];
     self.loadedSpaces = [NSMutableSet new];
@@ -1664,17 +1678,27 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     UILabel *label = [self lgNativeLargeTitle];
     if (!label) return self.cachedNativeTitleFrame;   // keep the last good reading
     self.cachedNativeTitleFrame = [label convertRect:label.bounds toView:self.view];
-    if (label.font && label.font.pointSize > 0) {
-        self.cachedNativeTitleFont = label.font;
+    UIFont *font = label.font;
+    if (font && font.pointSize > 0) {
+        self.cachedNativeTitleFont = font;
         // Persist the font object too, so the next launch draws the first frame with
-        // it instead of the scaled fallback.
-        NSData *fontData = [NSKeyedArchiver archivedDataWithRootObject:label.font
-                                              requiringSecureCoding:NO error:nil];
-        if (fontData) [NSUserDefaults.standardUserDefaults setObject:fontData forKey:LGTitleFont];
+        // it instead of the scaled fallback. Only write when the host font actually
+        // changes: archiving + NSUserDefaults writes once a second would hitch the
+        // scroll/tab-switch runs.
+        NSString *fontKey = [NSString stringWithFormat:@"%@@%.2f", font.fontName ?: @"", font.pointSize];
+        if (![fontKey isEqualToString:self.lastSavedTitleFontKey]) {
+            NSData *fontData = [NSKeyedArchiver archivedDataWithRootObject:font
+                                                  requiringSecureCoding:NO error:nil];
+            if (fontData) {
+                [NSUserDefaults.standardUserDefaults setObject:fontData forKey:LGTitleFont];
+                self.lastSavedTitleFontKey = fontKey;
+            }
+        }
     }
     CGFloat hostX = CGRectGetMinX(self.cachedNativeTitleFrame);
-    if (hostX > 4 && hostX < 60) {
+    if (hostX > 4 && hostX < 60 && fabs(hostX - self.lastSavedTitleX) > 0.25) {
         [NSUserDefaults.standardUserDefaults setDouble:hostX forKey:LGTitleX];
+        self.lastSavedTitleX = hostX;
     }
     return self.cachedNativeTitleFrame;
 }
@@ -1808,8 +1832,8 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
         if (now - self.lastSuppressTime > 0.5) {
             self.lastSuppressTime = now;
             [self lgSuppressNativeSearch:YES];
+            [self lgSuppressHostInlineTitle:YES];
         }
-        [self lgSuppressHostInlineTitle:YES];
         CFTimeInterval runningNow = now;
         if (runningNow - self.lastRunningCheck > 1.0) {
             self.lastRunningCheck = runningNow;
@@ -1849,8 +1873,10 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     if (self.onAppsTab) {
         // First layout after a tab return: the host's search bar may have been
         // rebuilt by SwiftUI in the same pass, so suppress it here as well.
-        if (!self.nativeMode) [self lgSuppressNativeSearch:YES];
-        [self lgSuppressHostInlineTitle:!self.nativeMode];
+        if (!self.nativeMode) {
+            [self lgSuppressNativeSearch:YES];
+            [self lgSuppressHostInlineTitle:YES];
+        }
     }
     [self syncIconAppearance];
 }
@@ -2095,31 +2121,18 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 
 - (void)lgUpdateTabVisibilityForce:(BOOL)force {
     CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    // Faster cadence while a tab leave is in its grace window, so the panel goes
-    // away right when the cross-fade finishes instead of a tick or two later.
-    CFTimeInterval interval = self.leftAppsAt > 0 ? 0.05 : 0.15;
-    if (!force && now - self.lastTabCheck < interval) return;
+    if (!force && now - self.lastTabCheck < 0.15) return;
     self.lastTabCheck = now;
     NSNumber *state = [self lgAppsTabState];
     BOOL onApps = state ? state.boolValue : YES;
+    BOOL wasOnApps = self.onAppsTab;
     self.onAppsTab = onApps;
-    // Leaving the Apps tab: the tab bar highlights the new tab immediately, while
-    // SwiftUI needs a cross-fade before the new page covers the container. Hiding
-    // the panel on that first tick exposed the host's native list underneath for
-    // the whole transition (a grey flash + list ghost on the next page). Keep the
-    // grid up for a short beat, then hide it once the new page is fully in place.
-    // leftAppsAt: 0 = on Apps tab, >0 = leave time (grace window), <0 = already hidden.
-    if (onApps) {
-        self.leftAppsAt = 0;
-    } else if (self.leftAppsAt > 0) {
-        if (now - self.leftAppsAt >= 0.3) self.leftAppsAt = -1;
-    } else if (self.leftAppsAt == 0) {
-        self.leftAppsAt = now;
-    }
-    BOOL leaving = self.leftAppsAt > 0;
-    self.panel.hidden = self.nativeMode || !(onApps || leaving);
+    if (onApps && !wasOnApps) self.lastHostTitleSuppress = 0;
+    // 0.0.9 behaviour: the panel simply follows the selected tab. No grace window,
+    // no extra view-tree scans here — anything heavier on the tab-switch path made
+    // switching to Sources/Tweaks stutter on device.
+    self.panel.hidden = self.nativeMode || !onApps;
     if (!onApps) [self finishSpaceDragCancelled:YES];
-    [self lgSuppressHostInlineTitle:onApps && !self.nativeMode];
     NSInteger current = state ? (state.boolValue ? 1 : 0) : -1;
     static NSInteger lastState = -2;
     if (current != lastState) {
