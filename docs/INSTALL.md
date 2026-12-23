@@ -6,7 +6,7 @@
 
 1. 确认 LiveContainer 版本 >= 3.8.0、iOS >= 15、arm64，并已导入用于模块签名的证书。
 2. 在全局 Tweaks 根目录移除旧的 `LCGridLayout*`，只保留一个版本。
-3. 导入 `dist/LCGridLayout_v1.1-slim.dylib`，在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
+3. 导入 `dist/LC Launcher.dylib`，在 LC 内使用当前证书重签。构建时的 ad hoc 签名不能替代这一步。
 4. 开启 Settings → Developer Settings → Load Tweaks to LiveContainer Itself。若开发设置未显示，按宿主操作连点版本号开启。
 5. 完全退出 LC，再打开，默认应进入网格。旧版本保存的原生模式不再恢复。
 
@@ -29,7 +29,9 @@
 
 ## 使用
 
-- 点击右下角按钮切换原生/网格；长按按钮打开设置。
+- 从屏幕右侧向内滑动（或拖动微珠）呼出 LCSwitcher 侧边栏：单列卡片列表，单点切换应用，长按卡片可关闭对应运行中的任务。
+- 侧边栏底部模式键：**单击**在原生列表 / 网格之间切换；**长按**打开设置页。
+- 设置页「网格状态」一节（与网格实时联动）：列数 4/5、图标大小、外观、显示应用名称、顶部间距、背景图片。
 - 图标大小滑条为 75%–125%，正中 100% 默认；默认手机 64pt、iPad 76pt，窄屏或五列时受单元格宽度限制。拖动滑条实时预览并保存。
 - 外观三选一：跟随系统、保留白天、保留夜间。作用范围是网格和插件的设置、菜单、图片选择等界面，原生列表保持宿主外观。
 - 隐藏应用不在网格中显示；网格不提供解锁入口，需要操作隐藏应用时切回原生列表。
@@ -45,7 +47,7 @@
 
 ## 排错与回退
 
-先在长按右下角按钮的设置里导出日志，核对文件名为 `LCGridLayout_v1.1-slim.dylib`。无网格时从设备容器获取 `Library/Logs/LCGridLayout.log`。
+先在 LCSwitcher 设置页（侧栏底部模式键长按）导出日志，核对文件名为 `LC Launcher.dylib`。无网格时从设备容器获取 `Library/Logs/LCGridLayout.log`。
 
 振动排查：保持 LC 前台，依次点「测试短震」「系统触感」，记录哪一个有实际触感，然后当次导出日志（重启会清空上一会话日志）。日志 `Haptics supportsHaptics` 是当前进程能力报告，`init/start/player failed` 带错误域/代码，`engine stopped` 是中断原因。`request accepted/sent` 仅表示请求提交，不能当作真实振动通过。
 

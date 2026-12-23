@@ -25,10 +25,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "Sources" / "LCGridLayout.m"
+LCSWITCHER_SOURCE = ROOT / "ThirdParty" / "LCSwitcher" / "LCSwitcher.m"
 VERSION_FILE = ROOT / "VERSION"
 
-# 编译单元。以后拆成多个 .m 时在这里加。
-SOURCES = [SOURCE]
+# 编译单元（build.sh 把以下两个 .m 编译成同一个 dylib）。
+# ThirdParty/LCSwitcher 是 MIT 许可的 oilycn/LCSwitcher 衍生整合代码。
+SOURCES = [SOURCE, LCSWITCHER_SOURCE]
 
 PAIRS = {")": "(", "]": "[", "}": "{"}
 

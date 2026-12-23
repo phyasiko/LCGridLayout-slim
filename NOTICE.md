@@ -24,10 +24,14 @@
 
 ## 第三方组件
 
-本插件不引入任何第三方库。编译时只链接系统框架：
+本仓库整合了 [oilycn/LCSwitcher](https://github.com/oilycn/LCSwitcher)（MIT 许可，Copyright (c) 2026 Oily / Gnoix）。
+源码位于 `ThirdParty/LCSwitcher/LCSwitcher.m` 与 `LCSwitcher.h`，许可全文见 `ThirdParty/LCSwitcher/LICENSE`；
+该目录保持 MIT 原样，受 MIT 许可约束，不改变本仓库其余部分的 AGPL-3.0 许可。整合后两个 `.m` 编进同一个 dylib，由 `scripts/build.sh` 一次 `clang -dynamiclib` 编译。
+
+除上述组件外不引入其他第三方库。编译时只链接系统框架：
 
 ```
-Foundation  UIKit  QuartzCore  CoreGraphics  PhotosUI  LocalAuthentication  CoreHaptics  ImageIO
+Foundation  UIKit  QuartzCore  CoreGraphics  PhotosUI  CoreHaptics  ImageIO
 ```
 
 `scripts/verify_macho.py` 会校验产物只依赖 `/usr/lib/` 与

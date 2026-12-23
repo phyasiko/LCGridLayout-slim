@@ -30,6 +30,7 @@ on:
     branches: [main]
     paths:
       - "Sources/**"
+      - "ThirdParty/**"
       - "scripts/**"
       - "VERSION"
       - ".github/workflows/build.yml"
@@ -81,8 +82,8 @@ jobs:
           V="$(tr -d '[:space:]' < VERSION)"
           [[ "$V" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::VERSION 必须是 主.次 或 主.次.修订 数字，实际是 '$V'"; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "dylib=LCGridLayout_v${V}-slim.dylib" >> "$GITHUB_OUTPUT"
-          echo "构建目标：LCGridLayout_v${V}-slim.dylib"
+          echo "dylib=LC Launcher.dylib" >> "$GITHUB_OUTPUT"
+          echo "构建目标：LC Launcher.dylib"
 
       - name: 计算发布标记
         id: rel
@@ -122,7 +123,7 @@ jobs:
             echo "is_beta=$IS_BETA"
             echo "label=$LABEL"
             echo "tag=$TAG"
-            echo "title=LCGridLayout v${LABEL}"
+            echo "title=LC Launcher v${LABEL}"
           } >> "$GITHUB_OUTPUT"
           echo "本次标记：${TAG}（上一个 beta：${LAST:-无}）"
 
@@ -149,7 +150,7 @@ jobs:
       - name: 上传 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LCGridLayout_${{ steps.rel.outputs.tag }}_run${{ github.run_number }}
+          name: LCLauncher_${{ steps.rel.outputs.tag }}_run${{ github.run_number }}
           path: |
             dist/${{ steps.ver.outputs.dylib }}
             dist/SHA256SUMS.txt

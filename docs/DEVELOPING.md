@@ -17,7 +17,9 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 
 ## 结构与边界
 
-继续保持单文件 Objective-C：C 工具函数、LGHaptics、LGEntry、LGPassView、LGCell、LGGridController 和 LGSheetController。不引入第三方依赖，不改宿主 IPA。
+两个 Objective-C 编译单元编进同一 dylib：`Sources/LCGridLayout.m`（C 工具函数、LGHaptics、LGEntry、LGPassView、LGCell、LGGridController）与 `ThirdParty/LCSwitcher/LCSwitcher.m`（MIT，oilycn/LCSwitcher：`LCSwitcherBeadView`、`LCSwitcherDrawerView`、`LCSwitcherOverlayController`、`LCSwitcher` 单例与 `LCSwitcherSettingsViewController`）。不引入其他第三方依赖，不改宿主 IPA。
+
+跨单元协议：共享 `NSUserDefaults` 键 `LCGridLayout.*`（含 `LCGridLayout.nativeMode`，缺省为网格）与三条普通 C 字符串常量通知 `LGModeWillChangeNotification` / `LGModeDidChangeNotification` / `LGSharedSettingsDidChangeNotification`。两个编译单元不互相引用 C 符号/类实现：LCSwitcher 在 `ThirdParty/LCSwitcher/LCSwitcher.m` 用同名字面量 `static NSString *const` 重定义通知名（`LCGridMode*`/`LCGridSharedSettingsDidChangeNotification`）后 post，网格侧在 `LGInitialize` 的 `addObserverForName:` 观察并调用 `lgApplySharedNativeMode` / `lgApplySharedSettings`；`LCSwitcher`/`LCSwitcherAppInfo` 类由网格侧用 `NSClassFromString` 运行时查找，编译期不需要头文件相互可见。
 
 已有 hook：UIViewController 的 viewWillAppear:/viewDidLayoutSubviews；SwiftUI.UIKitTabBarController 的两个 selected setter。0.0.4 新增 LCAppInfo.displayName / iconIsDarkIcon: 两个经过参数数量和类型检查的 getter hook；链式保留原 IMP，缺接口时只降级原生同步。宿主门禁仍 >= 3.8.0，未知界面不得任意覆盖；LGPassView 命中自身时继续穿透。
 
@@ -28,10 +30,10 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 | 功能 | 代码入口 |
 |---|---|
 | 图标大小 | LGClampedIconScale / LGIconSide；LGCell.layoutSubviews；sizeForItemAtIndexPath；updateIconLayout |
-| 大小和外观设置 | LGSheetController 的 settingCardWithTitle、iconScaleChanged、appearanceChanged；handleSheetAction:value: |
+| 网格状态设置（整合到 LCSwitcher） | LCSwitcherSettingsViewController 的「网格状态」节：handleLayoutColumnsChanged:/handleLayoutIconScaleChanged:/handleLayoutAppearanceChanged:/handleLayoutShowNamesChanged:/handleLayoutCompactTopChanged:/saveGridBackground:；写 LCGridLayout.* 键并发 LGSharedSettingsDidChangeNotification |
 | 外观应用 | LGPreferredAppearance / applyAppearance；控制器 overrideUserInterfaceStyle，不改 window 或宿主 |
 | 单应用定制 | LGCustomizationKey / LGCustomization / LGSaveCustomization；renameEntry、saveCustomIcon、resetCustomization |
-| 相册流程 | chooseImageForEntry:retries:；entry=nil 表示背景；picker 回调捕获本次 entry，取消不写入 |
+| 相册流程 | chooseImageForEntry:retries:（自定义图标）；背景图由 LCSwitcher 的 presentGridBackgroundPicker / picker:didFinishPicking: 写入 Library/Application Support/LCGridLayout/background.jpg（LGBackgroundPath） |
 | 最终图标与补全 | LGRenderedIconCache / LGIconResourceRevision / configureIconForEntry；requestIconForEntry → scheduleNextIcon → generateIconForEntry；按需生成、按 key 丢弃旧回调 |
 | 触觉请求与诊断 | LGHaptics / LGInteractionFeedback；懒加载保留的 Core Haptics、绑定视图的 UIKit 回退、设置双测试入口 |
 | 原生同步 | LGNativeCustomization / LGNativeCustomizationKey / LGInstallNativeCustomizationHooks；实际 Info.plist 身份校验，每个定制对象路径只读一次 |
@@ -48,7 +50,8 @@ BUILD VERIFIED 才算构建通过；每次对外发布递增 VERSION，保留已
 - LCGridLayout.iconScale：默认 1，范围 0.75–1.25，滑条中点为 1。
 - LCGridLayout.appearance：0 跟随系统、1 浅色、2 深色，非法值回退系统。
 - LCGridLayout.customizations：按 local/shared、bundle id、folder 组合标识，记录可选 name 和 icon 文件名。绝不能写到 Info.plist 或改变启动 folder/container。
-- 0.0.6 精简版不再写入 LCGridLayout.titleX / titleFont；旧键留在用户偏好中不影响运行。
+- LCGridLayout.nativeMode：YES=原生列表、NO=网格；键缺失时默认网格。由 LCSwitcher 底部模式键写入并通知网格即时应用。
+- 旧 LCGridLayout.titleX / titleFont 已不再写入，旧键留在用户偏好中不影响运行。
 
 文件：Library/Application Support/LCGridLayout/background.jpg；Icons/<随机 UUID>.png 为 512px 自定义图标。只允许该目录中的单层 PNG 文件名。原子写入新图标后更新映射，再清旧文件；恢复一项时保留另一项；从网格卸载时清理对应定制。
 

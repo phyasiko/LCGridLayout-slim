@@ -24,8 +24,6 @@ static NSString *LGSessionSpaceID;
 static NSString *const LGIconScale = @"LCGridLayout.iconScale";
 static NSString *const LGAppearance = @"LCGridLayout.appearance";
 static NSString *const LGCustomizations = @"LCGridLayout.customizations";
-static NSString *const LGTitleX = @"LCGridLayout.titleX";
-static NSString *const LGTitleFont = @"LCGridLayout.titleFont";
 static CFTimeInterval LGStartTime;
 // Mode is shared by rebuilt overlays, but never restored across process launches.
 static BOOL LGSessionNativeMode = NO;
@@ -1244,54 +1242,16 @@ static UIView *LGRunningLight(CGFloat size) {
 }
 @end
 
-#pragma mark - Settings sheet
+// Shared with LCSwitcher (same process, separate dylib): the side switcher's
+// bottom-left key toggles between the grid and the host's native list, and its
+// settings panel writes the same LCGridLayout.* defaults the grid reads.
+static NSString *const LGModeUDKey = @"LCGridLayout.nativeMode";
 
-typedef NS_ENUM(NSInteger, LGSheetAction) {
-    LGSheetActionColumns4 = 0,
-    LGSheetActionColumns5,
-    LGSheetActionToggleNames,
-    LGSheetActionToggleCompact,
-    LGSheetActionChooseBackground,
-    LGSheetActionRemoveBackground,
-    LGSheetActionIconScale,
-    LGSheetActionAppearance,
-};
-
-// Grouped card layout instead of a tall action sheet: every setting is one row
-// in a rounded card, with segmented controls and switches as the input.
-@interface LGSheetController : UIViewController
-@property(nonatomic, copy) NSString *summary;
-@property(nonatomic) NSInteger columns;
-@property(nonatomic) BOOL showNames;
-@property(nonatomic) BOOL compactTop;
-@property(nonatomic) BOOL hasBackground;
-@property(nonatomic) CGFloat iconScale;
-@property(nonatomic) UIUserInterfaceStyle appearance;
-@property(nonatomic, strong) UILabel *iconScaleLabel;
-// Native list mode shows a trimmed sheet: grid settings are meaningless while
-// the grid is not on screen.
-@property(nonatomic) BOOL nativeMode;
-@property(nonatomic, strong) NSMutableArray<UILabel *> *lgPrimaryLabels;
-@property(nonatomic, strong) NSMutableArray<UILabel *> *lgSecondaryLabels;
-@property(nonatomic, strong) NSMutableArray<UIView *> *lgCards;
-@property(nonatomic, strong) NSMutableArray<UIView *> *lgSeparators;
-@property(nonatomic, copy) void (^handler)(LGSheetAction action, CGFloat value);
-- (BOOL)lgIsDark;
-- (UIColor *)lgSheetTextColor;
-- (UIColor *)lgSheetSecondaryTextColor;
-- (UIColor *)lgSheetPageColor;
-- (UIColor *)lgSheetCardColor;
-- (UIColor *)lgSheetSeparatorColor;
-- (void)lgApplyColors;
-- (void)lgRegisterLabel:(UILabel *)label secondary:(BOOL)secondary;
-- (UIView *)headerView;
-- (void)buildNativeBranchInRoot:(UIStackView *)root;
-- (UIView *)rowWithTitle:(NSString *)title control:(UIView *)control;
-- (UIView *)cardWithRows:(NSArray<UIView *> *)rows;
-- (UIView *)separator;
-- (UIButton *)pillButton:(NSString *)title action:(SEL)action;
-- (UIView *)settingCardWithTitle:(UIView *)title control:(UIControl *)control;
-@end
+// Exported for LCSwitcher (same process, separate dylib). NSNotificationCenter
+// and NSUserDefaults are per-process, so plain C strings are enough to share.
+NSString *const LGModeDidChangeNotification = @"LGModeDidChangeNotification";
+NSString *const LGModeWillChangeNotification = @"LGModeWillChangeNotification";
+NSString *const LGSharedSettingsDidChangeNotification = @"LGSharedSettingsDidChangeNotification";
 
 @interface LGGridController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, PHPickerViewControllerDelegate, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate>
 @property(nonatomic, strong) UIView *panel;
@@ -1322,11 +1282,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) CFTimeInterval lastDragTick;
 @property(nonatomic, strong) id inactiveObserver;
 @property(nonatomic) CFTimeInterval lastRunningCheck;
-// This build always opens in the grid and has no native/grid switch. A long
-// press on our own "App" title is kept as the settings entry point only.
-@property(nonatomic, strong) UILongPressGestureRecognizer *titlePress;
-@property(nonatomic, strong) UILabel *inlineTitleLabel;
-@property(nonatomic, strong) UILongPressGestureRecognizer *inlineTitlePress;
 @property(nonatomic, strong) NSArray<LGEntry *> *entries;
 @property(nonatomic, strong) NSMutableSet<NSString *> *failedIcons;
 @property(nonatomic, copy) NSString *lastIconContext;
@@ -1348,22 +1303,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *iconQueue;
 @property(nonatomic) BOOL iconDrainScheduled;
 @property(nonatomic, strong) LGEntry *iconPickerEntry;
-// Large title at the top-left, like the native Apps page. Kept as a close to
-// the host's own large title as possible: font/position are probed from it once
-// and the result is remembered so the first frame already matches.
-@property(nonatomic, strong) UILabel *titleLabel;
 @property(nonatomic) CGFloat lgBottomInset;
 @property(nonatomic) CGFloat lgContentTop;
-// Snapshot of the navigation bar's inline-title center, measured once per
-// layout pass. Scroll callbacks must not walk the navigation bar view tree.
-@property(nonatomic) CGFloat cachedInlineCenterY;
 @property(nonatomic) CFTimeInterval lastTabProbe;
 @property(nonatomic) CGFloat cachedTabTop;
 @property(nonatomic) BOOL cachedTabTopValid;
-@property(nonatomic) CGFloat cachedNavButtonBottom;
-@property(nonatomic) CFTimeInterval lastNativeTitleProbe;
-@property(nonatomic) CGRect cachedNativeTitleFrame;
-@property(nonatomic, strong) UIFont *cachedNativeTitleFont;
 // Host search UI hidden while the grid is up, restored on exit.
 @property(nonatomic, strong) NSHashTable<UIView *> *suppressedSearchViews;
 @property(nonatomic, strong) NSHashTable<UILabel *> *suppressedHostInlineTitles;
@@ -1380,8 +1324,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) CFTimeInterval lgAppDirRefreshPending;
 - (void)lgSuppressNativeSearch:(BOOL)suppress;
 - (void)lgSuppressHostInlineTitle:(BOOL)suppress;
-- (UILabel *)lgNativeLargeTitle;
-- (CGRect)lgNativeTitleFrame;
 - (CGFloat)lgTopInset;
 - (void)lgSyncLayout;
 - (void)scheduleNextIcon;
@@ -1414,7 +1356,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe;
 - (void)lgUpdateEdgeFades;
 - (CGFloat)lgFloatingTabTopForHeight:(CGFloat)h safe:(UIEdgeInsets)safe;
-- (void)lgUpdateTitleCollapse;
 - (void)refresh;
 - (void)finishSpaceDragCancelled:(BOOL)cancelled;
 - (void)rebuildSpaces;
@@ -1425,6 +1366,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (UIMenu *)lgMenuForEntry:(LGEntry *)entry;
 - (void)lgUninstallEntry:(LGEntry *)entry;
 - (void)lgDetachContextInteraction;
+- (void)lgApplySharedNativeMode;
+- (void)lgApplySharedSettings;
 @end
 
 #pragma mark - Official host app actions
@@ -1513,8 +1456,7 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
                 if (label.window && !label.hidden && label.alpha > 0.05 &&
                     label.font.pointSize >= 12 && label.font.pointSize <= 44 &&
                     label.text.length > 0 &&
-                    ([label.text isEqualToString:self.titleLabel.text] ||
-                     [[label.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                    ([[label.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
                         caseInsensitiveCompare:@"app"] == NSOrderedSame)) {
                     CGRect rect = [label convertRect:label.bounds toView:label.window];
                     if (CGRectGetMinY(rect) < 160 && CGRectGetWidth(rect) < 240 &&
@@ -1584,40 +1526,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.dimView.userInteractionEnabled = NO;
     self.dimView.hidden = YES;
     [self.panel addSubview:self.dimView];
-    self.titleLabel = [UILabel new];
-    self.titleLabel.text = @"App";
-    // Use the font captured from the host's own large title in a previous session.
-    // Without it the first frames draw with the UIFontMetrics-scaled fallback (39pt
-    // line height) and the title visibly shrinks once the probe replaces it with
-    // the host's font (37pt). Same story as the title x: measure once, keep forever.
-    UIFont *savedTitleFont = nil;
-    NSData *fontData = [NSUserDefaults.standardUserDefaults dataForKey:LGTitleFont];
-    if (fontData) {
-        savedTitleFont = [NSKeyedUnarchiver unarchivedObjectOfClass:UIFont.class fromData:fontData error:nil];
-    }
-    if ([savedTitleFont isKindOfClass:UIFont.class]) {
-        self.titleLabel.font = savedTitleFont;
-        self.titleLabel.adjustsFontForContentSizeCategory = NO;
-    } else {
-        UIFont *titleBase = [UIFont systemFontOfSize:34 weight:UIFontWeightBold];
-        self.titleLabel.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleLargeTitle] scaledFontForFont:titleBase];
-        self.titleLabel.adjustsFontForContentSizeCategory = YES;
-    }
-    self.titleLabel.textColor = UIColor.labelColor;
-    [self.panel addSubview:self.titleLabel];
-    // Collapsed inline "App" title in the navigation bar: iOS 26's native list
-    // fades the large title out and brings a centered inline title in as you
-    // scroll. Mirror that with our own inline label so grid scrolling matches
-    // the host's own navigation-title collapse.
-    self.inlineTitleLabel = [UILabel new];
-    self.inlineTitleLabel.text = @"App";
-    self.inlineTitleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
-    self.inlineTitleLabel.textColor = UIColor.labelColor;
-    self.inlineTitleLabel.textAlignment = NSTextAlignmentCenter;
-    self.inlineTitleLabel.hidden = YES;
-    self.inlineTitleLabel.alpha = 0;
-    [self.panel addSubview:self.inlineTitleLabel];
-    self.cachedNativeTitleFrame = CGRectNull;   // nothing measured yet; drives the fast retry
     self.currentSpaceID = LGSessionSpaceID ?: LGHomeSpace;
     self.spaceCollections = [NSMutableDictionary new];
     self.loadedSpaces = [NSMutableSet new];
@@ -1641,25 +1549,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.bottomFadeView.userInteractionEnabled = NO;
     self.bottomFadeView.backgroundColor = UIColor.clearColor;
     [self.panel addSubview:self.bottomFadeView];
-    // The pager covers the whole page now, so lift the title entry points back
-    // above it; otherwise the scroll view would swallow their touches. The old
-    // UIPageControl dots are intentionally gone (user does not want the dot).
-    [self.panel bringSubviewToFront:self.titleLabel];
-    [self.panel bringSubviewToFront:self.inlineTitleLabel];
-    // This build has no native/grid switch. The title keeps only a long press
-    // that opens the grid settings sheet.
-    self.titleLabel.userInteractionEnabled = YES;
-    self.titleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
-    self.titleLabel.accessibilityHint = @"长按打开网格设置";
-    self.titlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
-    self.titlePress.minimumPressDuration = 0.45;
-    [self.titleLabel addGestureRecognizer:self.titlePress];
-    self.inlineTitleLabel.userInteractionEnabled = YES;
-    self.inlineTitleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
-    self.inlineTitleLabel.accessibilityHint = @"长按打开网格设置";
-    self.inlineTitlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
-    self.inlineTitlePress.minimumPressDuration = 0.45;
-    [self.inlineTitleLabel addGestureRecognizer:self.inlineTitlePress];
     self.longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
     self.longPress.minimumPressDuration = 0.3;
     self.longPress.delegate = self;   // keep long press off the close badge
@@ -1678,90 +1567,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [self refresh];
     [self lgStartAppDirectoryWatch];
 }
-// First large-title label the host has on screen. Used once per session to
-// match our "App" against the real one while switching layouts.
-- (UILabel *)lgNativeLargeTitle {
-    UIWindow *window = self.view.window;
-    if (!window || !window.rootViewController) return nil;
-    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window.rootViewController.view];
-    NSUInteger visited = 0;
-    while (queue.count > 0 && visited < 800) {
-        UIView *view = queue.firstObject;
-        [queue removeObjectAtIndex:0];
-        visited++;
-        if ([view isKindOfClass:UILabel.class]) {
-            UILabel *label = (UILabel *)view;
-            // Never match our own "App" — it is the same size and would make the
-            // alignment read its own position back.
-            if ([label isDescendantOfView:self.view]) {
-                continue;
-            }
-            if (label.font.pointSize >= 30 && label.font.pointSize <= 40 &&
-                label.text.length > 0 && !label.hidden && label.alpha > 0.05 && label.window) {
-                // A collapsed large title stays in the hierarchy after it scrolls
-                // away (often with alpha 1). Only accept it while it is really on
-                // screen, otherwise it shadows the inline title that replaced it
-                // and the tap entry point dies as soon as the list scrolls.
-                CGRect r = [label convertRect:label.bounds toView:label.window];
-                if (!CGRectIsEmpty(r) && CGRectIntersectsRect(r, label.window.bounds) &&
-                    CGRectGetMidY(r) < label.window.bounds.size.height * 0.5) return label;
-            }
-        }
-        for (UIView *sub in view.subviews) if (sub != self.view) [queue addObject:sub];
-    }
-    return nil;
-}
-
-// The host's own "App" title text. Never compare against a single literal:
-// zh-Hans is "App", en "My Apps", the tab item "Apps".
-- (BOOL)lgTitleTextMatches:(NSString *)text {
-    if (text.length == 0) return NO;
-    NSString *t = [[text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-    if (t.length == 0) return NO;
-    NSMutableArray<NSString *> *cands = [NSMutableArray new];
-    if (self.titleLabel.text.length) [cands addObject:self.titleLabel.text.lowercaseString];
-    NSString *apps = [self lgAppsTabTitle];
-    if (apps.length) [cands addObject:apps.lowercaseString];
-    NSString *title = LGTitle();
-    if (title.length) [cands addObject:title.lowercaseString];
-    [cands addObject:@"app"];
-    [cands addObject:@"apps"];
-    for (NSString *cand in cands) if ([cand isEqualToString:t]) return YES;
-    return NO;
-}
-
-// Native large title frame in our own coordinates. Probed once a second rather than
-// on every layout pass: it walks the whole window, and the value only changes when
-// the host re-lays out. CGRectNull means "not found yet", which makes the caller fall
-// back to its own default.
-- (CGRect)lgNativeTitleFrame {
-    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    // Retry fast until the first success. At mount our view has no window yet and
-    // the large title is not rendered, so the first probe fails and the fallback is
-    // used; once measured the 1s cadence is plenty.
-    CFTimeInterval interval = CGRectIsNull(self.cachedNativeTitleFrame) ? 0.15 : 1.0;
-    if (now - self.lastNativeTitleProbe < interval) return self.cachedNativeTitleFrame;
-    self.lastNativeTitleProbe = now;
-    UILabel *label = [self lgNativeLargeTitle];
-    if (!label) return self.cachedNativeTitleFrame;   // keep the last good reading
-    self.cachedNativeTitleFrame = [label convertRect:label.bounds toView:self.view];
-    if (label.font && label.font.pointSize > 0) {
-        self.cachedNativeTitleFont = label.font;
-        // Persist the font object too, so the next launch draws the first frame with
-        // it instead of the scaled fallback (which reads one notch bigger).
-        NSData *fontData = [NSKeyedArchiver archivedDataWithRootObject:label.font
-                                              requiringSecureCoding:NO error:nil];
-        if (fontData) [NSUserDefaults.standardUserDefaults setObject:fontData forKey:LGTitleFont];
-    }
-    CGFloat hostX = CGRectGetMinX(self.cachedNativeTitleFrame);
-    if (hostX > 4 && hostX < 60) {
-        // Persist: the next launch starts on the measured value instead of flashing
-        // the fallback for a fraction of a second.
-        [NSUserDefaults.standardUserDefaults setDouble:hostX forKey:LGTitleX];
-    }
-    return self.cachedNativeTitleFrame;
-}
-
 - (CGFloat)lgTopInset {
     // Anchor on the bar's *buttons*, not on the bar's height. The bar grows by ~52pt
     // for the large title and again by ~52pt when the search field is revealed; both
@@ -1769,7 +1574,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     UINavigationController *nav = self.navigationController;
     if (nav && !nav.navigationBarHidden && nav.navigationBar) {
         CGFloat bottom = [self lgNavButtonBottomInBar:nav.navigationBar];
-        self.cachedNavButtonBottom = bottom;
         // Native leaves ~22pt between the button row and the large title; the title
         // itself is drawn another 8pt lower, so 12 here lands on the same line.
         if (bottom > 0) return bottom + 12;
@@ -1873,47 +1677,9 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 // Grid frame inside the panel. Kept separate from viewDidLayoutSubviews so a
 // compact-top toggle can re-run just this without a full layout pass.
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe {
-    // Probe first (once a second), then borrow the host's font before measuring the
-    // line height, so the title is the same object the native page draws.
-    [self lgNativeTitleFrame];
-    if (self.cachedNativeTitleFont) {
-        self.titleLabel.adjustsFontForContentSizeCategory = NO;
-        self.titleLabel.font = self.cachedNativeTitleFont;
-    }
-    CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
-    // +13 puts the title exactly on the host's 119.333; with the host's font copied
-    // over, the old "2pt too low" reading no longer applies.
-    CGFloat contentTop = top + 13 + titleHeight + 6;
-    // Content starts below the large title via the collection's contentInset.top,
-    // not by cropping the pager frame at contentTop (that leaves a solid strip of
-    // panel background above the grid — a fake "black navigation bar").
-    self.lgContentTop = contentTop;
-    // The title follows the host's own large title, which is the only value guaranteed
-    // to match. The search field is NOT the anchor: on iOS 26 the host title sits at
-    // 20pt while its search text starts at 16pt, so deriving the title x from the
-    // field put it 4pt left.
-    CGFloat inset = 16;
-    CGFloat savedX = [NSUserDefaults.standardUserDefaults doubleForKey:LGTitleX];
-    if (savedX > 4 && savedX < 60) inset = savedX;
-    CGRect hostTitle = [self lgNativeTitleFrame];
-    if (!CGRectIsNull(hostTitle)) {
-        CGFloat hostX = CGRectGetMinX(hostTitle);
-        if (hostX > 4 && hostX < 60) inset = hostX;
-    }
-    // Hit area follows the text itself: taps right of "App" must not toggle.
-    CGFloat titleMaxW = MAX(0, w - inset * 2);
-    CGFloat titleW = MIN(titleMaxW, ceil([self.titleLabel sizeThatFits:CGSizeMake(titleMaxW, titleHeight)].width) + 4);
-    self.titleLabel.frame = CGRectMake(inset, top + 13, titleW, titleHeight);
-    // The host is one full-page ScrollView with floating Liquid Glass capsules at
-    // both ends. Our pager therefore covers the entire page: icons scroll behind
-    // the top capsules (blurred into the same hazy transition as the native list)
-    // and behind the tab capsule at the bottom. contentInset.top reserves the
-    // large-title area; contentInset.bottom reserves the tab capsule tail.
-    // Cache the inline-title anchor once per layout: scroll callbacks read this
-    // cached value instead of walking the navigation bar view tree per frame.
-    CGFloat navBottom = self.cachedNavButtonBottom;
-    self.cachedInlineCenterY = navBottom > 0 ? (navBottom - 22) : (safe.top + 22);
-    self.inlineTitleLabel.frame = CGRectMake(0, self.cachedInlineCenterY - 22, w, 44);
+    // 自绘大标题/内联标题已移除（设置入口迁到 LCSwitcher 侧边栏），
+    // 网格内容直接从导航栏按钮行下方开始；宿主标题仍由 lgSuppressHostInlineTitle: 隐藏。
+    self.lgContentTop = top + 6;
     CGFloat tabTop = [self lgFloatingTabTopForHeight:h safe:safe];
     self.lgBottomInset = MAX(0, h - tabTop) + 16;
     CGRect frame = CGRectMake(0, 0, w, h);
@@ -1930,7 +1696,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.bottomFadeView.frame = CGRectMake(0, h - bottomFadeH, w, bottomFadeH);
     [self lgUpdateEdgeFades];
     [self layoutSpacesAligned:resized];
-    [self lgUpdateTitleCollapse];
     if (!self.loggedLayout && self.view.window) {
         self.loggedLayout = YES;
         LGLog([NSString stringWithFormat:@"Layout top=%.0f grid=%@", top, NSStringFromCGRect(frame)]);
@@ -1964,51 +1729,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     }
     self.cachedTabTopValid = NO;
     return h - safe.bottom - capsule;
-}
-
-// Mirror the host's large-title collapse (LCAppListView uses .navigationTitle
-// in its default large mode): as the grid scrolls down, fade the large "App"
-// title out and fade a centered inline "App" title into the navigation bar.
-// Both carry the same tap/long-press gestures, so the entry point never moves
-// out of reach and never interferes with the host's own navigation bar.
-- (void)lgUpdateTitleCollapse {
-    if (self.nativeMode) {
-        self.titleLabel.alpha = 1;
-        self.titleLabel.transform = CGAffineTransformIdentity;
-        self.titleLabel.userInteractionEnabled = YES;
-        self.inlineTitleLabel.hidden = YES;
-        self.inlineTitleLabel.alpha = 0;
-        self.inlineTitleLabel.userInteractionEnabled = NO;
-        return;
-    }
-    UICollectionView *collection = self.spaceCollections[self.currentSpaceID];
-    // A UICollectionView with contentInset.top starts at contentOffset.y =
-    // -contentInset.top. The host's .navigationTitle collapse is driven by the
-    // distance scrolled past the content top, not by the raw offset — using the
-    // raw value kept p at 0 for the entire large-title inset, so "App" never
-    // moved on the first drag. Converting to a content-relative offset makes it
-    // travel immediately, exactly like LCAppListView.
-    CGFloat insetTop = collection ? collection.contentInset.top : 0;
-    CGFloat rawY = collection ? collection.contentOffset.y : 0;
-    CGFloat y = MAX(0, rawY + insetTop);
-    CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
-    CGFloat threshold = MAX(44, titleHeight + 16);
-    CGFloat p = MIN(1, y / threshold);
-    // Travel from the large-title anchor up to the inline-title anchor in the
-    // navigation bar, so "App" visibly moves toward the center as it collapses
-    // (matching the host's large-title -> inline-title transition). The top and
-    // bottom scroll-edge fades are untouched and keep the soft official look.
-    CGFloat largeCenterY = CGRectGetMidY(self.titleLabel.frame);
-    CGFloat travel = MAX(0, largeCenterY - self.cachedInlineCenterY);
-    self.titleLabel.transform = CGAffineTransformMakeTranslation(0, -p * travel);
-    self.titleLabel.alpha = 1 - p;
-    self.titleLabel.userInteractionEnabled = p < 0.5;
-
-    // Frame is positioned once per layout pass (lgLayoutContentWithWidth:); the
-    // scroll callback only drives the fade so no geometry walks happen per frame.
-    self.inlineTitleLabel.alpha = p;
-    self.inlineTitleLabel.hidden = p <= 0.01;
-    self.inlineTitleLabel.userInteractionEnabled = p >= 0.5;
 }
 
 // Faint scroll-edge fade into the page background. CAGradientLayer with resolved
@@ -2202,8 +1922,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
             LGSessionSpaceID = self.currentSpaceID;
             self.collection = self.spaceCollections[self.currentSpaceID];
         }
-    } else if ([scrollView isKindOfClass:UICollectionView.class]) {
-        [self lgUpdateTitleCollapse];
     }
 }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
@@ -2213,11 +1931,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     if (scrollView == self.spacesPager) self.spaceTransitioning = NO;
 }
 
-- (void)handleSwitchLongPress:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan) return;
-    LGTactile(self.view, 0.65, 0.40);
-    [self showSettings];
-}
 - (void)applyMode {
     if (self.nativeMode) [self finishSpaceDragCancelled:YES];
     self.panel.hidden = self.nativeMode;
@@ -2225,8 +1938,33 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     // not eligible), hide it again when the grid takes over.
     [self lgSuppressHostInlineTitle:!self.nativeMode];
     [self lgSuppressNativeSearch:!self.nativeMode];
-    [self lgUpdateTitleCollapse];
     LGSessionNativeMode = self.nativeMode;
+}
+// LCSwitcher（同进程、独立 dylib）的底部模式键写入 LCGridLayout.nativeMode 后发
+// LGModeDidChangeNotification；这里把它落到当前网格：切换面板显隐、恢复/隐藏宿主
+// 原生标题与搜索栏，并重排一次。
+- (void)lgApplySharedNativeMode {
+    BOOL nativeList = [NSUserDefaults.standardUserDefaults boolForKey:LGModeUDKey];
+    if (self.nativeMode == nativeList) return;
+    self.nativeMode = nativeList;
+    [self applyMode];
+    [self.view setNeedsLayout];
+    [self lgSyncLayout];
+    if (!nativeList) {
+        [self updateIconLayout];
+        [self reloadSpaceCells];
+    }
+    LGLog(nativeList ? @"LCSwitcher: switched to host native list" : @"LCSwitcher: switched back to grid");
+}
+// LCSwitcher 设置页改的是同一批 LCGridLayout.* 键：重新读取并即时刷新外观、图标
+// 尺寸、名称、顶部间距和背景，不重建控制器。
+- (void)lgApplySharedSettings {
+    [self applyAppearance];
+    [self updateIconLayout];
+    [self reloadSpaceCells];
+    [self loadBackground];
+    [self.view setNeedsLayout];
+    [self lgSyncLayout];
 }
 - (void)updateIconLayout {
     for (UICollectionView *collection in self.spaceCollections.allValues) {
@@ -2828,11 +2566,7 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     // image can never leak the host either.
     self.panel.backgroundColor = UIColor.systemGroupedBackgroundColor;
 }
-- (void)chooseBackground {
-    [self chooseImageForEntry:nil retries:3];
-}
 - (void)chooseImageForEntry:(LGEntry *)entry retries:(NSInteger)retries {
-    // Called from the settings action sheet as well: let it finish dismissing first.
     if (self.presentedViewController) {
         if (retries <= 0) { LGLog(@"Image picker postponed: another sheet is still presented"); return; }
         __weak typeof(self) weakSelf = self;
@@ -2869,8 +2603,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
                     [weakSelf showAlertTitle:@"无法读取图片" message:@"图片可能尚未下载完成，请重试或换一张图片。"];
                 } else if (entry) {
                     [weakSelf saveCustomIcon:image forEntry:entry];
-                } else {
-                    [weakSelf applyBackground:image];
                 }
             });
         }];
@@ -2950,43 +2682,6 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [self showAlertTitle:LGNativeHooksInstalled ? @"已更新" : @"已更新网格"
                  message:LGNativeHooksInstalled ? @"网格已更新。原生列表可能仍显示旧缓存，请完全退出并重新打开 LiveContainer。停用插件后将显示原名称和图标。" : @"当前 LiveContainer 接口不兼容，原生列表保持原样。详情可导出调试日志查看。"];
 }
-- (void)applyBackground:(UIImage *)image {
-    // Cap the stored file so decoding stays cheap on launch.
-    CGFloat maxSide = 2200;
-    CGSize size = image.size;
-    CGFloat ratio = MIN(1, maxSide / MAX(size.width, size.height));
-    if (ratio < 1) {
-        CGSize target = CGSizeMake(round(size.width * ratio), round(size.height * ratio));
-        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:target];
-        image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-            [image drawInRect:CGRectMake(0, 0, target.width, target.height)];
-        }];
-    }
-    NSData *data = UIImageJPEGRepresentation(image, 0.9);
-    if (!data || ![data writeToFile:LGBackgroundPath() atomically:YES]) {
-        [self showError:@"背景图片保存失败，请重试。"];
-        return;
-    }
-    [self loadBackground];
-    LGLog(@"Background image updated");
-}
-- (void)removeBackground {
-    [NSFileManager.defaultManager removeItemAtPath:LGBackgroundPath() error:nil];
-    [self loadBackground];
-}
-- (void)exportLog {
-    if (self.presentedViewController) return;
-    NSURL *url = [NSURL fileURLWithPath:LGLogPath()];
-    if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) {
-        [self showError:@"还没有日志文件：插件可能没有被加载。"];
-        return;
-    }
-    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-    share.popoverPresentationController.sourceView = self.view;
-    share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:share animated:YES completion:nil];
-}
-
 #pragma mark - Spaces
 
 - (NSArray<LGEntry *> *)entriesForCollection:(UICollectionView *)collection {
@@ -3065,9 +2760,7 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
         BOOL resized = !CGSizeEqualToSize(collection.bounds.size, size);
         collection.frame = CGRectMake(i * size.width, 0, size.width, size.height);
         // Keep the content-relative scroll distance when the top inset changes
-        // (e.g. the host large title collapses while on the native list). Without
-        // this, rawY + insetTop picks up a phantom offset in lgUpdateTitleCollapse
-        // and the inline "App" title stays stuck at the top after switching back.
+        // (e.g. switching native list <-> grid, or compact-top toggle).
         CGFloat relativeY = collection.contentOffset.y + collection.contentInset.top;
         collection.contentInset = tail;
         collection.contentOffset = CGPointMake(collection.contentOffset.x, relativeY - tail.top);
@@ -3701,100 +3394,12 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 }
 
 
-- (void)showSettings {
-    if (self.presentedViewController) return;
-    LGSheetController *sheet = [LGSheetController new];
-    sheet.nativeMode = self.nativeMode;
-    sheet.summary = self.nativeMode
-        ? @"原生列表模式下，网格设置暂不可用"
-        : [NSString stringWithFormat:@"共 %lu 个应用 · 冲突 %lu · 异常 %lu",
-           (unsigned long)self.entries.count,
-           (unsigned long)LGCountAmbiguous,
-           (unsigned long)LGCountDamaged];
-    sheet.columns = [NSUserDefaults.standardUserDefaults integerForKey:LGColumns];
-    sheet.showNames = [NSUserDefaults.standardUserDefaults boolForKey:LGNames];
-    sheet.compactTop = [NSUserDefaults.standardUserDefaults boolForKey:LGCompactTop];
-    sheet.hasBackground = self.backgroundView.image != nil;
-    sheet.iconScale = LGClampedIconScale([NSUserDefaults.standardUserDefaults doubleForKey:LGIconScale]);
-    sheet.appearance = LGPreferredAppearance();
-    sheet.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle;
-    __weak typeof(self) weakSelf = self;
-    sheet.handler = ^(LGSheetAction action, CGFloat value) { [weakSelf handleSheetAction:action value:value]; };
-    if (@available(iOS 15.0, *)) {
-        // sheetPresentationController is only non-nil when the style is pageSheet
-        // (or formSheet); make it explicit rather than relying on the system default.
-        sheet.modalPresentationStyle = UIModalPresentationPageSheet;
-        UISheetPresentationController *presentation = sheet.sheetPresentationController;
-        if (presentation) {
-            // Single fixed detent: the sheet stays at the height it opens at, so
-            // dragging the grabber cannot switch to another detent and change the
-            // sheet's backdrop material/color. Its content scrolls in its own UIScrollView.
-            presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent];
-            presentation.prefersGrabberVisible = YES;
-            presentation.preferredCornerRadius = 24;
-            // The sheet's own view.backgroundColor (opaque systemGroupedBackgroundColor,
-            // set in LGSheetController.viewDidLoad) keeps it from showing a pale/white
-            // translucent wash or shifting with appearance. Do not set a background
-            // material on the presentation controller itself (unsupported on iOS SDK).
-        }
-    }
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)handleSheetAction:(LGSheetAction)action value:(CGFloat)value {
-    switch (action) {
-        case LGSheetActionIconScale:
-            [NSUserDefaults.standardUserDefaults setDouble:LGClampedIconScale(value) forKey:LGIconScale];
-            [self updateIconLayout];
-            break;
-        case LGSheetActionAppearance:
-            [NSUserDefaults.standardUserDefaults setInteger:(NSInteger)value forKey:LGAppearance];
-            [self applyAppearance];
-            break;
-        case LGSheetActionColumns4:
-        case LGSheetActionColumns5: {
-            NSInteger columns = (action == LGSheetActionColumns4) ? 4 : 5;
-            [NSUserDefaults.standardUserDefaults setInteger:columns forKey:LGColumns];
-            [self updateIconLayout];
-            [self reloadSpaceCells];
-            break;
-        }
-        case LGSheetActionToggleNames: {
-            BOOL names = [NSUserDefaults.standardUserDefaults boolForKey:LGNames];
-            [NSUserDefaults.standardUserDefaults setBool:!names forKey:LGNames];
-            [self updateIconLayout];
-            [self reloadSpaceCells];
-            break;
-        }
-        case LGSheetActionToggleCompact: {
-            BOOL compact = [NSUserDefaults.standardUserDefaults boolForKey:LGCompactTop];
-            [NSUserDefaults.standardUserDefaults setBool:!compact forKey:LGCompactTop];
-            [self.view setNeedsLayout];
-            break;
-        }
-        case LGSheetActionChooseBackground:
-        case LGSheetActionRemoveBackground: {
-            // The sheet is dismissing; give UIKit a beat before presenting the
-            // picker on top of it. The braces are required: a block literal
-            // inside a case would otherwise be skipped by the jumps to later
-            // case labels (error: cannot jump to this case label).
-            __weak typeof(self) weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                LGGridController *grid = weakSelf;
-                if (!grid || !grid.view.window) return;
-                if (action == LGSheetActionChooseBackground) [grid chooseBackground];
-                else [grid removeBackground];
-            });
-            break;
-        }
-    }
-}
-
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     [self syncIconAppearance];
 }
 @end
+
 
 static const void *LGOverlayKey = &LGOverlayKey;
 // 挂载复查判定为"不是 App 列表页"（标题对不上）的页面打上此标记，
@@ -4219,311 +3824,20 @@ __attribute__((constructor)) static void LGInitialize(void) {
                 // Pick up apps installed/removed while the host was in background.
                 for (LGGridController *grid in LGOverlaysSnapshot()) [grid refresh];
             }];
+            // LCSwitcher (same process) toggles the native list and edits the grid
+            // settings from its own sheet. Apply both without waiting for a tick.
+            id (^observe)(NSString *) = ^(NSString *name) {
+                return [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                    for (LGGridController *grid in LGOverlaysSnapshot()) {
+                        if ([note.name isEqualToString:LGModeDidChangeNotification]) [grid lgApplySharedNativeMode];
+                        else [grid lgApplySharedSettings];
+                    }
+                }];
+            };
+            observe(LGModeDidChangeNotification);
+            observe(LGSharedSettingsDidChangeNotification);
         });
     }
 }
 
-#pragma mark - Settings sheet implementation
-
-@implementation LGSheetController
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.lgPrimaryLabels = [NSMutableArray new];
-    self.lgSecondaryLabels = [NSMutableArray new];
-    self.lgCards = [NSMutableArray new];
-    self.lgSeparators = [NSMutableArray new];
-    self.view.opaque = YES;
-
-    UIScrollView *scroll = [UIScrollView new];
-    scroll.alwaysBounceVertical = YES;
-    scroll.showsVerticalScrollIndicator = NO;
-    scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:scroll];
-
-    UIStackView *root = [UIStackView new];
-    root.axis = UILayoutConstraintAxisVertical;
-    root.spacing = 16;
-    root.translatesAutoresizingMaskIntoConstraints = NO;
-    [scroll addSubview:root];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [scroll.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [root.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:10],
-        [root.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:20],
-        [root.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-20],
-        [root.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],
-        [root.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-40],
-    ]];
-
-    [root addArrangedSubview:[self headerView]];
-
-    UILabel *summary = [UILabel new];
-    summary.text = self.summary;
-    summary.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    summary.numberOfLines = 0;
-    summary.adjustsFontForContentSizeCategory = YES;
-    [self lgRegisterLabel:summary secondary:YES];
-    [root addArrangedSubview:summary];
-    [root setCustomSpacing:6 afterView:summary];
-
-    if (self.nativeMode) {
-        [self buildNativeBranchInRoot:root];
-        [self lgApplyColors];
-        return;
-    }
-
-    UISegmentedControl *columns = [[UISegmentedControl alloc] initWithItems:@[@"4 列", @"5 列"]];
-    columns.selectedSegmentIndex = self.columns == 5 ? 1 : 0;
-    [columns addTarget:self action:@selector(columnsChanged:) forControlEvents:UIControlEventValueChanged];
-    [columns.widthAnchor constraintEqualToConstant:150].active = YES;
-    [root addArrangedSubview:[self cardWithRows:@[[self rowWithTitle:@"列数" control:columns]]]];
-    [root setCustomSpacing:6 afterView:root.arrangedSubviews.lastObject];
-
-    self.iconScaleLabel = [UILabel new];
-    self.iconScaleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    [self lgRegisterLabel:self.iconScaleLabel secondary:NO];
-    UISlider *size = [UISlider new];
-    size.minimumValue = 0.75;
-    size.maximumValue = 1.25;
-    size.value = self.iconScale;
-    size.accessibilityLabel = @"图标大小，中央为默认";
-    [size addTarget:self action:@selector(iconScaleChanged:) forControlEvents:UIControlEventValueChanged];
-    [self updateIconScaleLabel:size];
-    [root addArrangedSubview:[self settingCardWithTitle:self.iconScaleLabel control:size]];
-
-    UILabel *appearanceTitle = [UILabel new];
-    appearanceTitle.text = @"外观";
-    appearanceTitle.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    [self lgRegisterLabel:appearanceTitle secondary:NO];
-    UISegmentedControl *appearance = [[UISegmentedControl alloc] initWithItems:@[@"跟随系统", @"保留白天", @"保留夜间"]];
-    appearance.selectedSegmentIndex = self.appearance;
-    appearance.accessibilityLabel = @"外观";
-    [appearance addTarget:self action:@selector(appearanceChanged:) forControlEvents:UIControlEventValueChanged];
-    [root addArrangedSubview:[self settingCardWithTitle:appearanceTitle control:appearance]];
-
-    UISwitch *names = [UISwitch new];
-    names.on = self.showNames;
-    [names addTarget:self action:@selector(namesChanged:) forControlEvents:UIControlEventValueChanged];
-    UISegmentedControl *spacing = [[UISegmentedControl alloc] initWithItems:@[@"紧凑", @"宽松"]];
-    spacing.selectedSegmentIndex = self.compactTop ? 0 : 1;
-    [spacing addTarget:self action:@selector(spacingChanged:) forControlEvents:UIControlEventValueChanged];
-    [spacing.widthAnchor constraintEqualToConstant:150].active = YES;
-    [root addArrangedSubview:[self cardWithRows:@[
-        [self rowWithTitle:@"应用名称" control:names],
-        [self separator],
-        [self rowWithTitle:@"顶部间距" control:spacing],
-    ]]];
-    [root setCustomSpacing:6 afterView:root.arrangedSubviews.lastObject];
-
-    NSMutableArray<UIView *> *backgroundRows = [NSMutableArray array];
-    [backgroundRows addObject:[self rowWithTitle:@"背景图片" control:[self pillButton:(self.hasBackground ? @"更换" : @"选择") action:@selector(chooseTapped)]]];
-    if (self.hasBackground) {
-        [backgroundRows addObject:[self separator]];
-        UIButton *remove = [self pillButton:@"移除" action:@selector(removeTapped)];
-        remove.tintColor = UIColor.systemRedColor;
-        [backgroundRows addObject:[self rowWithTitle:@"恢复默认底色" control:remove]];
-    }
-    [root addArrangedSubview:[self cardWithRows:backgroundRows]];
-    [root setCustomSpacing:6 afterView:root.arrangedSubviews.lastObject];
-    // No switch button here: this build always opens in the grid, and the
-    // native/grid toggle now belongs to the side switcher (integrated later).
-    [self lgApplyColors];
-}
-
-// Native mode: no grid options and no mode-switch button (the user toggles
-// layouts by tapping the "App" title); tap outside the sheet to dismiss it.
-- (void)buildNativeBranchInRoot:(UIStackView *)root {
-    UILabel *hint = [UILabel new];
-    hint.text = @"当前显示的是原生列表。宫格布局的设置项等切回宫格后再调整。";
-    hint.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    hint.numberOfLines = 0;
-    hint.adjustsFontForContentSizeCategory = YES;
-    [self lgRegisterLabel:hint secondary:YES];
-    [root addArrangedSubview:hint];
-}
-
-- (UIView *)headerView {
-    // Title only: the sheet is dismissed by tapping outside it or dragging it
-    // down, so the old top-right 完成 button is gone.
-    UILabel *title = [UILabel new];
-    title.text = self.nativeMode ? @"布局" : @"网格设置";
-    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
-    title.adjustsFontForContentSizeCategory = YES;
-    [self lgRegisterLabel:title secondary:NO];
-    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-
-    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[title, [UIView new]]];
-    row.axis = UILayoutConstraintAxisHorizontal;
-    row.alignment = UIStackViewAlignmentCenter;
-    return row;
-}
-
-// No 完成 button and no custom window overlay: UISheetPresentationController
-// already dismisses on tapping the dimmed area and dragging the grabber. Adding a
-// window-level overlay above the presentation broke hit-testing (blocking both the
-// controls and the detent pan) and interfered with the sheet's backdrop dimming.
-
-- (UIView *)rowWithTitle:(NSString *)title control:(UIView *)control {
-    UIView *row = [UIView new];
-    UILabel *label = [UILabel new];
-    label.text = title;
-    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    label.adjustsFontForContentSizeCategory = YES;
-    [self lgRegisterLabel:label secondary:NO];
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    control.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addSubview:label];
-    [row addSubview:control];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.heightAnchor constraintGreaterThanOrEqualToConstant:52],
-        [label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:16],
-        [label.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [label.trailingAnchor constraintLessThanOrEqualToAnchor:control.leadingAnchor constant:-12],
-        [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
-        [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
-        [control.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor constant:8],
-        [control.bottomAnchor constraintLessThanOrEqualToAnchor:row.bottomAnchor constant:-8],
-    ]];
-    return row;
-}
-
-- (UIView *)cardWithRows:(NSArray<UIView *> *)rows {
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 0;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIView *card = [UIView new];
-    [self.lgCards addObject:card];
-    card.layer.cornerRadius = 14;
-    card.layer.cornerCurve = kCACornerCurveContinuous;
-    [card addSubview:stack];
-    [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:card.topAnchor],
-        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
-        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
-        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
-    ]];
-    return card;
-}
-
-- (UIView *)settingCardWithTitle:(UIView *)title control:(UIControl *)control {
-    // Stack vertically so the three appearance choices also fit a 320pt-wide phone.
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title, control]];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 8;
-    stack.layoutMarginsRelativeArrangement = YES;
-    stack.layoutMargins = UIEdgeInsetsMake(12, 16, 12, 16);
-    [control.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
-    return [self cardWithRows:@[stack]];
-}
-- (void)updateIconScaleLabel:(UISlider *)slider {
-    NSInteger percent = lround(slider.value * 100);
-    self.iconScaleLabel.text = [NSString stringWithFormat:@"图标大小 · %ld%%%@", (long)percent, percent == 100 ? @"（默认）" : @""];
-    slider.accessibilityValue = [NSString stringWithFormat:@"%ld%%", (long)percent];
-}
-- (void)iconScaleChanged:(UISlider *)slider {
-    CGFloat value = round(slider.value * 100) / 100;
-    if (fabs(value - 1.0) <= 0.025) value = 1.0;  // easy to return to the center default
-    slider.value = value;
-    [self updateIconScaleLabel:slider];
-    if (self.handler) self.handler(LGSheetActionIconScale, value);
-}
-- (void)appearanceChanged:(UISegmentedControl *)control {
-    self.appearance = control.selectedSegmentIndex;
-    self.overrideUserInterfaceStyle = self.appearance;
-    [self lgApplyColors];
-    if (self.handler) self.handler(LGSheetActionAppearance, self.appearance);
-}
-
-// Explicit, opaque colors so the sheet never depends on the host's glass
-// material: in light mode white labelColor over a pale translucent sheet was
-// unreadable. Colors follow the sheet's own resolved appearance.
-- (BOOL)lgIsDark {
-    if (self.overrideUserInterfaceStyle == UIUserInterfaceStyleDark) return YES;
-    if (self.overrideUserInterfaceStyle == UIUserInterfaceStyleLight) return NO;
-    return self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-}
-- (UIColor *)lgSheetTextColor {
-    return [self lgIsDark] ? [UIColor colorWithWhite:0.98 alpha:1.0] : [UIColor colorWithWhite:0.07 alpha:1.0];
-}
-- (UIColor *)lgSheetSecondaryTextColor {
-    return [self lgIsDark] ? [UIColor colorWithWhite:0.72 alpha:1.0] : [UIColor colorWithWhite:0.34 alpha:1.0];
-}
-- (UIColor *)lgSheetPageColor {
-    return [self lgIsDark]
-        ? [UIColor colorWithRed:0.106 green:0.106 blue:0.118 alpha:1.0]
-        : [UIColor colorWithRed:0.949 green:0.949 blue:0.969 alpha:1.0];
-}
-- (UIColor *)lgSheetCardColor {
-    return [self lgIsDark]
-        ? [UIColor colorWithRed:0.173 green:0.173 blue:0.188 alpha:1.0]
-        : [UIColor whiteColor];
-}
-- (UIColor *)lgSheetSeparatorColor {
-    return [self lgIsDark] ? [UIColor colorWithWhite:1.0 alpha:0.14] : [UIColor colorWithWhite:0.0 alpha:0.12];
-}
-- (void)lgRegisterLabel:(UILabel *)label secondary:(BOOL)secondary {
-    [(secondary ? self.lgSecondaryLabels : self.lgPrimaryLabels) addObject:label];
-    label.textColor = secondary ? [self lgSheetSecondaryTextColor] : [self lgSheetTextColor];
-}
-- (void)lgApplyColors {
-    self.view.opaque = YES;
-    self.view.backgroundColor = [self lgSheetPageColor];
-    for (UILabel *label in self.lgPrimaryLabels) label.textColor = [self lgSheetTextColor];
-    for (UILabel *label in self.lgSecondaryLabels) label.textColor = [self lgSheetSecondaryTextColor];
-    for (UIView *card in self.lgCards) card.backgroundColor = [self lgSheetCardColor];
-    for (UIView *line in self.lgSeparators) line.backgroundColor = [self lgSheetSeparatorColor];
-}
-- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
-    [super traitCollectionDidChange:previousTraitCollection];
-    if (previousTraitCollection &&
-        [previousTraitCollection hasDifferentColorAppearanceComparedToTraitCollection:self.traitCollection]) {
-        [self lgApplyColors];
-    }
-}
-
-- (UIView *)separator {
-    UIView *line = [UIView new];
-    [self.lgSeparators addObject:line];
-    [line.heightAnchor constraintEqualToConstant:0.5].active = YES;
-    return line;
-}
-
-- (UIButton *)pillButton:(NSString *)title action:(SEL)action {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *config = [UIButtonConfiguration grayButtonConfiguration];
-    config.title = title;
-    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
-    button.configuration = config;
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    return button;
-}
-
-// Live settings (columns/names/spacing) apply behind the sheet without closing
-// it; anything that presents another controller runs after dismissal.
-- (void)fire:(LGSheetAction)action dismiss:(BOOL)dismiss {
-    void (^handler)(LGSheetAction, CGFloat) = self.handler;
-    if (!dismiss) {
-        if (handler) handler(action, 0);
-        return;
-    }
-    [self dismissViewControllerAnimated:YES completion:^{
-        if (handler) handler(action, 0);
-    }];
-}
-
-- (void)columnsChanged:(UISegmentedControl *)control { [self fire:(control.selectedSegmentIndex == 0 ? LGSheetActionColumns4 : LGSheetActionColumns5) dismiss:NO]; }
-- (void)namesChanged:(UISwitch *)control { [self fire:LGSheetActionToggleNames dismiss:NO]; }
-- (void)spacingChanged:(UISegmentedControl *)control { [self fire:LGSheetActionToggleCompact dismiss:NO]; }
-- (void)chooseTapped { [self fire:LGSheetActionChooseBackground dismiss:YES]; }
-- (void)removeTapped { [self fire:LGSheetActionRemoveBackground dismiss:YES]; }
-
-@end
 

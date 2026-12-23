@@ -5,6 +5,44 @@ AGPL-3.0 第 5(a) 条要求衍生作品标注修改并给出日期。以下是�
 
 同步上游时不要删除本文件，也不要删掉 `.github/upstream-state.json`。
 
+## 1.1 — 整合 LCSwitcher 侧边栏、移除卡片切换器与边框按钮（2026-12-23）
+
+将 MIT 许可的 [oilycn/LCSwitcher](https://github.com/oilycn/LCSwitcher)（Copyright (c) 2026 Oily / Gnoix）并入
+同一 dylib：`ThirdParty/LCSwitcher/LCSwitcher.{h,m}`（保持 MIT，许可见 `LICENSE`），与 `Sources/LCGridLayout.m`
+一起由 `scripts/build.sh` 编译；lint 与 CI 关键文件/路径同步。
+
+- **右侧内滑呼出侧边栏**：屏幕右侧向内滑动（或微珠）打开 LCSwitcher 抽屉，单列卡片列表展示应用；
+  长按卡片可关闭对应运行中的任务，修复多任务形态下侧边栏关不掉窗口的问题（统一走
+  `DecoratedAppSceneViewController -closeWindow`，并纳入 `windowHostingView.subviews`）。
+- **底部按钮改造**：删除 LCSwitcher 底部「画中画/悬浮窗」按钮及全部 PiP 功能；改为「切换原生列表 /
+  网格状态」键：单击切换，长按打开网格设置。按钮写入/读取共享键 `LCGridLayout.nativeMode`（缺省为网格），
+  发 `LGModeDidChangeNotification` / `LGSharedSettingsDidChangeNotification`，网格侧在 `LGInitialize` 观察并即时应用。
+- **网格设置整合到 LCSwitcher 设置页**：`LCSwitcherSettingsViewController` 改为 3 节（手势与液态边框 /
+  网格状态 / 单开模式）；“网格状态”含列数、图标大小、外观、显示应用名称、顶部间距、背景图片，与
+  `LCGridLayout` 共用 `LCGridLayout.*` 键并双向联动。
+- **删除多任务卡片式切换器**：整个 `LCTaskSwitcherViewController` / 卡片窗口 / Dock / `switcherForm` 配置与
+  设置行移除；抽屉列表固定单列 `createGlassListRowWithApp:`。
+- **删除右上角边框设置**：注入到 LiveContainer 多任务管理界面导航栏右上角的“边框设置” `UIBarButtonItem`
+  及其挂载、定时同步代码全部移除。
+- **删除旧网格设置面板与自绘标题**：移除 `LGSheetController`、`LGSheetAction`、`showSettings`、背景选择/
+  导出日志等旧入口与 `titleLabel`/`inlineTitleLabel`/`lgNativeLargeTitle`/`lgNativeTitleFrame`/
+  `lgUpdateTitleCollapse` 标题系统；`lgLayoutContentWithWidth:` 顶部留白为 `top + 6`。插件仅保留既有的 UIKit 外观/标签切换 hook 与 LC getter hook。
+
+## 1.1 — 整合 LCSwitcher 并更名 LC Launcher（2026-12-23）
+
+- 产物 dylib 更名为 `LC Launcher.dylib`（`scripts/build.sh`、`.github/workflows/build.yml`、
+  `scripts/render_release_notes.py` 与文档同步）；`install_name` 为 `@rpath/LC Launcher.dylib`，
+  `dist/latest.dylib` 作为最新产物软链。
+- 把 MIT 许可的 [oilycn/LCSwitcher](https://github.com/oilycn/LCSwitcher)（Copyright (c) 2026 Oily / Gnoix）
+  作为第二个编译单元合入同一 dylib：屏幕右侧内滑呼出侧边栏；去掉底部画中画/悬浮窗按钮，
+  改为「原生列表 / 网格状态」切换键（单击切换、长按打开设置）；网格状态设置并入
+  LCSwitcher 设置页的「网格状态」节，与 `LCGridLayout.*` 偏好键双向实时联动。
+- 删除 LCSwitcher 自带的多任务卡片式切换器、Dock、切换按钮与设置项，保留侧边栏单列卡片列表
+  和卡片长按关闭进程；删除注入到多任务管理界面右上角的「边框设置」导航按钮；
+  删除 PiP / 悬浮窗相关代码；修复多任务形态下无法关闭正在运行窗口的问题。
+- 网格侧删除旧的 `LGSheetController` 设置面板与自绘大标题/内联标题系统，`LGTitleX`/`LGTitleFont`
+  不再写入；网格顶部留白改为固定的导航栏下方 `top + 6`，设置入口统一迁到 LCSwitcher 侧边栏。
+
 ## 1.1 — 交互、菜单与自动刷新（2026-12-23）
 
 基于 0.0.12（移除 `UIRefreshControl`、对齐多任务启动）继续迭代。版本号改为两段 `1.1`，

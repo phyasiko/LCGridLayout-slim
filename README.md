@@ -33,11 +33,13 @@
 - **单个应用定制**：长按图标菜单提供「修改名称 / 更换图标」，有定制时显示「恢复原名称 / 恢复原图标」。同步网格和 LiveContainer 原生列表的显示，不改应用包或启动标识。原生旧页面可能需彻底退出重开才能刷新。相册图片居中裁成 512px PNG，取消选图不改变已有设置。
 - **每次冷启动进入网格**：原生/网格切换仅在当前进程记忆，旧的持久化模式键会移除。
 
+`ThirdParty/LCSwitcher/` 下整合了 [oilycn/LCSwitcher](https://github.com/oilycn/LCSwitcher)（MIT，Copyright (c) 2026 Oily / Gnoix），与本插件编进同一 dylib，详见 [NOTICE.md](NOTICE.md)。
+
 ## 保留的功能
 
-4/5 列、名称显隐、下拉刷新、拖动排序、隐藏和卸载、背景图片、运行状态角标及可用时的微珠窗口联动。
+4/5 列、名称显隐、拖动排序、卸载、背景图片、运行状态角标及可用时的微珠窗口联动。
 
-当前版本不再提供原生列表 / 网格切换入口（安装后始终为网格）；长按网格标题「App」打开网格设置。图标长按 0.3 秒识别后，移动进入拖动；停留约 0.35 秒或提前松手打开菜单。
+交互：安装后默认进入网格。从屏幕右侧向内滑动（或拖动微珠）呼出 LCSwitcher 侧边栏，单列卡片列表；侧栏底部模式键**单击**在原生列表 / 网格之间切换，**长按**打开设置页（网格设置已整合为其中「网格状态」一节，与网格实时联动）。长按卡片可关闭对应运行中的任务。多任务卡片式切换器、悬浮窗 / PiP 与右上角「边框设置」按钮均已移除；隐藏应用的解锁入口随底部计数一并移除。图标长按 0.3 秒识别后，移动进入拖动；停留约 0.35 秒或提前松手打开菜单。
 
 ## 安装与构建
 
@@ -50,7 +52,7 @@ python3 scripts/test_icon_cache.py   # 真实 PNG 缓存及提取的显示/生�
 bash scripts/build.sh
 ```
 
-必须看到 **BUILD VERIFIED**。输出 `dist/LCGridLayout_v1.1-slim.dylib`，日志在 `logs/build.log`。只使用系统框架，默认 ad hoc 签名。
+必须看到 **BUILD VERIFIED**。输出 `dist/LC Launcher.dylib`，日志在 `logs/build.log`。只使用系统框架，默认 ad hoc 签名。
 
 设备上先移除旧的 `LCGridLayout*`，再导入全局 Tweaks，使用 LC 当前证书重签，开启 Load Tweaks to LiveContainer Itself，完全退出重开。详见 [安装说明](docs/INSTALL.md)。
 
@@ -136,8 +138,9 @@ bash scripts/build.sh
 ## 目录
 
 ```
-Sources/LCGridLayout.m      插件源码
-scripts/build.sh            构建 + 校验 + 复制产物
+Sources/LCGridLayout.m              网格插件源码
+ThirdParty/LCSwitcher/LCSwitcher.m  侧边栏（MIT，oilycn/LCSwitcher），同 dylib 编译
+scripts/build.sh      构建 + 校验 + 复制产物
 scripts/verify_macho.py     Mach-O 平台/架构/依赖校验
 docs/INSTALL.md             安装、使用、排错、回退与删除
 docs/TESTING.md             真机验收清单

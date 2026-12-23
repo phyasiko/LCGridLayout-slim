@@ -68,7 +68,7 @@ jobs:
       - name: 关键文件仍在
         run: |
           set -euo pipefail
-          for f in Sources/LCGridLayout.m scripts/build.sh scripts/verify_macho.py VERSION docs/INSTALL.md docs/TESTING.md; do
+          for f in Sources/LCGridLayout.m ThirdParty/LCSwitcher/LCSwitcher.m ThirdParty/LCSwitcher/LICENSE scripts/build.sh scripts/verify_macho.py VERSION docs/INSTALL.md docs/TESTING.md; do
             test -f "$f" || { echo "::error::关键文件缺失: $f"; exit 1; }
           done
           echo "OK: 关键文件齐全"

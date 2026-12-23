@@ -18,17 +18,21 @@ main() {
   # Every build gets a sequence number so old dylibs stay distinguishable.
   VERSION="$(tr -d '[:space:]' < VERSION 2>/dev/null || true)"
   [[ -n "$VERSION" ]] || { echo "BLOCKED: VERSION file is missing or empty."; exit 2; }
-  NAME="LCGridLayout_v${VERSION}-slim"
+  NAME="LC Launcher"
   OUTPUT="$PROJECT_DIR/build/${NAME}.dylib"
   set -x
+  # 单 dylib 两个编译单元：网格桌面 Sources/LCGridLayout.m + 整合的侧边切换器
+  # ThirdParty/LCSwitcher/LCSwitcher.m（MIT，oilycn/LCSwitcher）。两者同进程通过
+  # NSNotificationCenter 与共享 NSUserDefaults 键联动，不互相链接符号。
   xcrun --sdk iphoneos clang -target arm64-apple-ios15.0 -isysroot "$SDK_PATH" \
     -dynamiclib -fobjc-arc -fblocks -O2 -g -Wall -Wextra \
     -Wno-unused-parameter -Wno-deprecated-declarations \
+    -I Sources -I ThirdParty/LCSwitcher \
     -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
     -framework PhotosUI \
     -framework CoreHaptics -framework ImageIO \
-    -install_name @rpath/${NAME}.dylib \
-    -Wl,-undefined,error Sources/LCGridLayout.m -o "$OUTPUT"
+    -install_name "@rpath/${NAME}.dylib" \
+    -Wl,-undefined,error Sources/LCGridLayout.m ThirdParty/LCSwitcher/LCSwitcher.m -o "$OUTPUT"
   codesign --force --sign "${LCGRID_SIGN_IDENTITY:--}" --timestamp=none "$OUTPUT"
   codesign --verify --strict --verbose=2 "$OUTPUT"
   file "$OUTPUT"
@@ -39,9 +43,9 @@ main() {
   python3 scripts/verify_macho.py "$OUTPUT"
   shasum -a 256 "$OUTPUT"
   cp "$OUTPUT" "dist/${NAME}.dylib"
-  ln -sfn "${NAME}.dylib" dist/LCGridLayout.dylib
+  ln -sfn "${NAME}.dylib" dist/latest.dylib
   set +x
-  echo "BUILD VERIFIED -> dist/${NAME}.dylib (dist/LCGridLayout.dylib is a symlink to the latest)"
+  echo "BUILD VERIFIED -> dist/${NAME}.dylib (dist/latest.dylib is a symlink to the latest)"
   echo 'Device loading/UI/coexistence tests remain required; see docs/TESTING.md.'
 }
 

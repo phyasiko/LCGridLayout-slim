@@ -21,7 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 BETA_NOTE = (
     "> **测试版**：功能和交互仍在调整，可能随时变动。"
-    "装机前确认 Tweaks 里只保留一个 `LCGridLayout*`。\n"
+    "装机前确认 Tweaks 里只保留一个 `LC Launcher*`。\n"
 )
 
 

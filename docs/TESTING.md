@@ -19,7 +19,7 @@ bash scripts/build.sh
 
 图标脚本提取实际缓存与显示/生成路径，使用真实 ImageIO 在临时目录测试 PNG（包含透明边缘）读写、内存重建后磁盘命中且不重复生成、深浅色/尺度/版本隔离、资源变更、损坏缓存、定制/恢复/丢图、生成失败、过期请求与容量边界。UIKit 使用替身；这不能证明真机动画、IconServices 渲染或速度。
 
-构建必须看到 BUILD VERIFIED 与 Mach-O PASS；确认 arm64、iOS device、签名有效且只有系统依赖。最终安装的是 `dist/LCGridLayout_v1.1-slim.dylib`，记录 SHA-256。
+构建必须看到 BUILD VERIFIED 与 Mach-O PASS；确认 arm64、iOS device、签名有效且只有系统依赖。最终安装的是 `dist/LC Launcher.dylib`，记录 SHA-256。
 
 ## 0.0.6 启动图标优先检查（全部待真机）
 
