@@ -308,10 +308,23 @@ static NSString *LCSharedSidebarStyle(void) {
     return @"floatingBead";
 }
 
-static NSString *LCSharedBeadStyle(void) {
-    NSString *s = LCLoadSharedConfig()[@"beadStyle"];
-    if (s.length) return s;
-    return @"minimalLine";
+// 侧边栏自定义：隐藏的应用文件夹（不显示在抽屉里）与用户自定义顺序。
+static NSArray<NSString *> *LCSharedSidebarHiddenFolders(void) {
+    NSArray *arr = LCLoadSharedConfig()[@"sidebarHiddenFolders"];
+    return [arr isKindOfClass:[NSArray class]] ? arr : @[];
+}
+
+static NSArray<NSString *> *LCSharedSidebarOrder(void) {
+    NSArray *arr = LCLoadSharedConfig()[@"sidebarOrder"];
+    return [arr isKindOfClass:[NSArray class]] ? arr : @[];
+}
+
+static void LCSaveSidebarHiddenFolders(NSArray<NSString *> *folders) {
+    LCSaveSharedConfigDict(@{@"sidebarHiddenFolders": folders ?: @[]});
+}
+
+static void LCSaveSidebarOrder(NSArray<NSString *> *folders) {
+    LCSaveSharedConfigDict(@{@"sidebarOrder": folders ?: @[]});
 }
 
 static CGFloat LCSharedCollapsedOpacity(void) {
@@ -712,7 +725,6 @@ static void LCApplyScreenScaleNow(void) {
 @property (nonatomic, copy, nullable) void (^onUserInteraction)(void);
 
 - (void)resetVisualState;
-- (void)applyBeadStyle:(NSString *)style;
 - (void)playIntroBreathingEffect;
 - (void)stopIntroBreathingEffect;
 
@@ -722,7 +734,6 @@ static void LCApplyScreenScaleNow(void) {
     UIView *_grabberBarView;
     BOOL _didTriggerSwipeOpen;
     BOOL _didPlayIntroBreath;
-    NSString *_currentBeadStyle;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -752,7 +763,7 @@ static void LCApplyScreenScaleNow(void) {
     _grabberBarView.layer.cornerRadius = 2.25;
     _grabberBarView.layer.cornerCurve = kCACornerCurveContinuous;
     _grabberBarView.layer.shadowColor = [UIColor blackColor].CGColor;
-    _grabberBarView.layer.shadowOpacity = 0.36;
+    _grabberBarView.layer.shadowOpacity = 0.0;
     _grabberBarView.layer.shadowRadius = 3.5;
     _grabberBarView.layer.shadowOffset = CGSizeZero;
     _grabberBarView.userInteractionEnabled = NO;
@@ -770,58 +781,6 @@ static void LCApplyScreenScaleNow(void) {
     longPress.minimumPressDuration = 0.5;
     longPress.cancelsTouchesInView = YES;
     [self addGestureRecognizer:longPress];
-}
-
-- (void)applyBeadStyle:(NSString *)style {
-    _currentBeadStyle = style.length ? [style copy] : @"minimalLine";
-    NSMutableArray<CALayer *> *toRemove = [NSMutableArray array];
-    for (CALayer *sub in _grabberBarView.layer.sublayers) {
-        if ([sub.name isEqualToString:@"lcBeadGrad"]) {
-            [toRemove addObject:sub];
-        }
-    }
-    for (CALayer *sub in toRemove) {
-        [sub removeFromSuperlayer];
-    }
-    _grabberBarView.layer.borderWidth = 0.0;
-
-    if ([_currentBeadStyle isEqualToString:@"glassCapsule"]) {
-        _grabberBarView.backgroundColor = [UIColor colorWithWhite:0.14 alpha:0.62];
-        _grabberBarView.layer.cornerRadius = 6.0;
-    } else if ([_currentBeadStyle isEqualToString:@"neonGlow"]) {
-        _grabberBarView.backgroundColor = [UIColor clearColor];
-        _grabberBarView.layer.cornerRadius = 3.0;
-        CAGradientLayer *grad = [CAGradientLayer layer];
-        grad.name = @"lcBeadGrad";
-        grad.frame = CGRectIsEmpty(_grabberBarView.bounds) ? CGRectMake(0, 0, 4.5, 52.0) : _grabberBarView.bounds;
-        grad.colors = @[(__bridge id)[UIColor systemCyanColor].CGColor, (__bridge id)[UIColor systemPurpleColor].CGColor];
-        grad.startPoint = CGPointMake(0.5, 0.0);
-        grad.endPoint = CGPointMake(0.5, 1.0);
-        grad.cornerRadius = 3.0;
-        [_grabberBarView.layer insertSublayer:grad atIndex:0];
-    } else if ([_currentBeadStyle isEqualToString:@"obsidianDot"]) {
-        _grabberBarView.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.80];
-        _grabberBarView.layer.cornerRadius = 9.0;
-    } else if ([_currentBeadStyle isEqualToString:@"auroraPill"]) {
-        _grabberBarView.backgroundColor = [UIColor clearColor];
-        _grabberBarView.layer.cornerRadius = 5.0;
-        CAGradientLayer *grad = [CAGradientLayer layer];
-        grad.name = @"lcBeadGrad";
-        grad.frame = CGRectIsEmpty(_grabberBarView.bounds) ? CGRectMake(0, 0, 4.5, 52.0) : _grabberBarView.bounds;
-        grad.colors = @[
-            (__bridge id)[UIColor colorWithRed:0.30 green:0.65 blue:1.0 alpha:0.85].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.58 green:0.40 blue:1.0 alpha:0.85].CGColor
-        ];
-        grad.startPoint = CGPointMake(0.0, 0.0);
-        grad.endPoint = CGPointMake(1.0, 1.0);
-        grad.cornerRadius = 5.0;
-        [_grabberBarView.layer insertSublayer:grad atIndex:0];
-    } else {
-        // minimalLine（默认：iOS 18+ 侧边实体按键同款黑色边框凸起动效）
-        _grabberBarView.backgroundColor = [UIColor clearColor];
-        _grabberBarView.layer.shadowOpacity = 0.0;
-    }
-    [self setNeedsLayout];
 }
 
 - (UIBezierPath *)bezelBulgePathForSize:(CGSize)size depth:(CGFloat)depth pinnedRight:(BOOL)right openCurveOnly:(BOOL)openOnly {
@@ -933,11 +892,9 @@ static void LCApplyScreenScaleNow(void) {
     UIBezierPath *fillPath = [self bezelBulgePathForSize:CGSizeMake(w, h) depth:restDepth pinnedRight:self.isPinnedRight openCurveOnly:NO];
     UIBezierPath *rimPath = [self bezelBulgePathForSize:CGSizeMake(w, h) depth:restDepth pinnedRight:self.isPinnedRight openCurveOnly:YES];
 
-    // 根据质感预设选择真实光学毛玻璃材质（经典 UIBlurEffect 严格遵循父容器 CAShapeLayer 遮罩，零矩形外罩，且随黑白背景实时折射）
-    BOOL isObsidian = [_currentBeadStyle isEqualToString:@"obsidianDot"];
-    UIBlurEffectStyle targetBlurStyle = isObsidian
-        ? UIBlurEffectStyleSystemUltraThinMaterialDark
-        : ([_currentBeadStyle isEqualToString:@"glassCapsule"] ? UIBlurEffectStyleSystemThinMaterial : UIBlurEffectStyleSystemUltraThinMaterial);
+    // 液态边框固定使用极简贴边光条（与 iOS 18+ 侧边实体按键同款）：真实光学毛玻璃
+    // 折射 + 白底高光棱边，去掉了原先可选的质感预设。
+    UIBlurEffectStyle targetBlurStyle = UIBlurEffectStyleSystemUltraThinMaterial;
 
     NSArray *bodyColors = @[
         (__bridge id)[UIColor colorWithWhite:0.50 alpha:0.10].CGColor,
@@ -951,55 +908,6 @@ static void LCApplyScreenScaleNow(void) {
         (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.65].CGColor,
         (__bridge id)[UIColor clearColor].CGColor
     ];
-
-    if ([_currentBeadStyle isEqualToString:@"glassCapsule"]) {
-        bodyColors = @[
-            (__bridge id)[UIColor colorWithWhite:0.45 alpha:0.14].CGColor,
-            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.06].CGColor
-        ];
-        darkRimColor = [UIColor colorWithWhite:0.0 alpha:0.24];
-    } else if ([_currentBeadStyle isEqualToString:@"neonGlow"]) {
-        bodyColors = @[
-            (__bridge id)[UIColor colorWithRed:0.12 green:0.58 blue:0.96 alpha:0.10].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.46 green:0.36 blue:0.96 alpha:0.04].CGColor
-        ];
-        darkRimColor = [UIColor colorWithRed:0.04 green:0.18 blue:0.42 alpha:0.26];
-        rimGradColors = @[
-            (__bridge id)[UIColor clearColor].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.14 green:0.74 blue:1.0 alpha:0.90].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.58 green:0.88 blue:1.0 alpha:1.0].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.48 green:0.38 blue:1.0 alpha:0.90].CGColor,
-            (__bridge id)[UIColor clearColor].CGColor
-        ];
-    } else if (isObsidian) {
-        // 烟熏深玻：贴近 iOS 18 硬件实体黑边内凹，白底下极度利落高级
-        bodyColors = @[
-            (__bridge id)[UIColor colorWithWhite:0.02 alpha:0.72].CGColor,
-            (__bridge id)[UIColor colorWithWhite:0.08 alpha:0.48].CGColor
-        ];
-        darkRimColor = [UIColor colorWithWhite:0.0 alpha:0.40];
-        rimGradColors = @[
-            (__bridge id)[UIColor clearColor].CGColor,
-            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.30].CGColor,
-            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.55].CGColor,
-            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.30].CGColor,
-            (__bridge id)[UIColor clearColor].CGColor
-        ];
-    } else if ([_currentBeadStyle isEqualToString:@"auroraPill"]) {
-        // 极光幻彩：真实磨砂折射体 + 极清淡微光内色 + 锐利冷紫极光高光棱边（彻底告别塑料感）
-        bodyColors = @[
-            (__bridge id)[UIColor colorWithRed:0.34 green:0.32 blue:0.62 alpha:0.08].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.60 green:0.46 blue:0.78 alpha:0.03].CGColor
-        ];
-        darkRimColor = [UIColor colorWithRed:0.14 green:0.12 blue:0.32 alpha:0.26];
-        rimGradColors = @[
-            (__bridge id)[UIColor clearColor].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.22 green:0.70 blue:1.0 alpha:0.90].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.58 green:0.44 blue:1.0 alpha:0.98].CGColor,
-            (__bridge id)[UIColor colorWithRed:0.88 green:0.42 blue:0.82 alpha:0.90].CGColor,
-            (__bridge id)[UIColor clearColor].CGColor
-        ];
-    }
 
     // Layer 1: 贴边接触微影（极紧致 2pt 阴影，白底托出玻璃立体厚度）
     if (!bezelShadow) {
@@ -1413,10 +1321,11 @@ static void LCApplyScreenScaleNow(void) {
 
 // MARK: - 单任务侧边抽屉面板视图 (LCSwitcherDrawerView)
 
-@interface LCSwitcherDrawerView : UIView
+@interface LCSwitcherDrawerView : UIView <UIGestureRecognizerDelegate>
 
 @property (nonatomic, copy, nullable) void (^onSelectApp)(LCSwitcherAppInfo *app);
 @property (nonatomic, copy, nullable) void (^onLongPressApp)(LCSwitcherAppInfo *app);
+@property (nonatomic, copy, nullable) void (^onSwipeCloseApp)(LCSwitcherAppInfo *app);
 @property (nonatomic, copy, nullable) void (^onReturnHome)(void);
 @property (nonatomic, copy, nullable) void (^onLongPressHome)(void);
 @property (nonatomic, copy, nullable) void (^onToggleAutoRotate)(BOOL enabled);
@@ -1879,8 +1788,8 @@ static void LCApplyScreenScaleNow(void) {
     for (UIView *sub in _layoutModeButton.subviews) {
         if ([sub isKindOfClass:[UIImageView class]]) { ((UIImageView *)sub).image = icon; break; }
     }
-    CGFloat tint = active ? 1.0 : 0.78;
-    _layoutModeButton.layer.borderColor = [UIColor colorWithRed:tint green:tint blue:1.0 alpha:0.55].CGColor;
+    // 模式键不再单独画外框，和底部其它按钮保持同样无边框样式。
+    _layoutModeButton.layer.borderColor = [UIColor clearColor].CGColor;
     _layoutModeButton.layer.cornerRadius = 15.0;
     _layoutModeButton.accessibilityLabel = active ? @"切换到原生列表" : @"切换到网格状态";
     _layoutModeButton.accessibilityHint = @"长按打开网格设置";
@@ -1948,11 +1857,23 @@ static void LCApplyScreenScaleNow(void) {
         [sub removeFromSuperview];
     }
 
+    // 自定义侧边栏：先按“显示的应用”过滤掉隐藏项，其余应用再按用户自定义顺序排序。
+    NSArray<NSString *> *hiddenFolders = LCSharedSidebarHiddenFolders();
+    NSArray<NSString *> *customOrder = LCSharedSidebarOrder();
+    NSArray<LCSwitcherAppInfo *> *visibleApps = apps;
+    if (hiddenFolders.count > 0) {
+        NSMutableArray<LCSwitcherAppInfo *> *kept = [NSMutableArray arrayWithCapacity:apps.count];
+        for (LCSwitcherAppInfo *app in apps) {
+            if (![hiddenFolders containsObject:app.folderName]) [kept addObject:app];
+        }
+        visibleApps = kept;
+    }
+
     // 排序优先级（参考 LCGridLayout）：前台运行 → 后台运行 → 用户置顶收藏 → 其余应用
     NSArray<NSString *> *pinnedFolders = LCSharedPinnedFolders();
-    NSArray<LCSwitcherAppInfo *> *orderedApps = apps;
-    if (apps.count > 1) {
-        orderedApps = [apps sortedArrayUsingComparator:^NSComparisonResult(LCSwitcherAppInfo *a, LCSwitcherAppInfo *b) {
+    NSArray<LCSwitcherAppInfo *> *orderedApps = visibleApps;
+    if (visibleApps.count > 1) {
+        orderedApps = [visibleApps sortedArrayUsingComparator:^NSComparisonResult(LCSwitcherAppInfo *a, LCSwitcherAppInfo *b) {
             int rankA = 3;
             int rankB = 3;
             if (gIsMultitaskHostMode) {
@@ -1975,6 +1896,14 @@ static void LCApplyScreenScaleNow(void) {
                 NSUInteger idxA = [pinnedFolders indexOfObject:a.folderName];
                 NSUInteger idxB = [pinnedFolders indexOfObject:b.folderName];
                 if (idxA != idxB) return idxA < idxB ? NSOrderedAscending : NSOrderedDescending;
+            }
+            // 同级应用按用户自定义顺序排；未在自定义列表里的保持扫描顺序排在后面。
+            if (customOrder.count > 0) {
+                NSUInteger cA = [customOrder indexOfObject:a.folderName];
+                NSUInteger cB = [customOrder indexOfObject:b.folderName];
+                NSUInteger rA = (cA == NSNotFound) ? customOrder.count : cA;
+                NSUInteger rB = (cB == NSNotFound) ? customOrder.count : cB;
+                if (rA != rB) return rA < rB ? NSOrderedAscending : NSOrderedDescending;
             }
             return NSOrderedSame;
         }];
@@ -2165,7 +2094,14 @@ static void LCApplyScreenScaleNow(void) {
     [card addTarget:self action:@selector(handleAppCardTapped:) forControlEvents:UIControlEventTouchUpInside];
     UILongPressGestureRecognizer *cardLP = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleAppCardLongPressed:)];
     cardLP.minimumPressDuration = 0.35;
+    cardLP.delegate = self;
     [card addGestureRecognizer:cardLP];
+    // 正在运行的卡片支持向左滑动结束任务：横向滑动才响应，纵向仍交给列表滚动。
+    objc_setAssociatedObject(card, "LCAppIsRunning", @(isRunning || isForeground), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIPanGestureRecognizer *swipeClose = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleAppCardSwipeClose:)];
+    swipeClose.cancelsTouchesInView = YES;
+    swipeClose.delegate = self;
+    [card addGestureRecognizer:swipeClose];
     return card;
 }
 
@@ -2198,9 +2134,231 @@ static void LCApplyScreenScaleNow(void) {
     }
 }
 
+// 运行中的卡片向左滑：跟手位移，越过阈值松手即结束任务并滑出消失；不够阈值则回弹。
+- (void)handleAppCardSwipeClose:(UIPanGestureRecognizer *)gesture {
+    UIView *card = gesture.view;
+    if (!card) return;
+    NSNumber *running = objc_getAssociatedObject(card, "LCAppIsRunning");
+    if (running && !running.boolValue) return;
+    CGFloat tx = [gesture translationInView:card.superview].x;
+    CGFloat width = MAX(1.0, card.bounds.size.width);
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan:
+            if (self.onUserInteraction) self.onUserInteraction();
+            break;
+        case UIGestureRecognizerStateChanged: {
+            CGFloat offset = MIN(0.0, tx);
+            card.transform = CGAffineTransformMakeTranslation(offset, 0.0);
+            card.alpha = MAX(0.25, 1.0 + offset / width * 0.9);
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            CGFloat velocity = [gesture velocityInView:card.superview].x;
+            BOOL passed = (tx < -width * 0.38) || (velocity < -700.0);
+            if (passed) {
+                LCSwitcherAppInfo *app = objc_getAssociatedObject(card, "LCAppInfoObject");
+                UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+                [feedback impactOccurred];
+                [UIView animateWithDuration:0.20 delay:0.0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+                    card.transform = CGAffineTransformMakeTranslation(-width - 24.0, 0.0);
+                    card.alpha = 0.0;
+                } completion:^(__unused BOOL finished) {
+                    [card removeFromSuperview];
+                    if (app && self.onSwipeCloseApp) self.onSwipeCloseApp(app);
+                }];
+            } else {
+                [UIView animateWithDuration:0.26 delay:0.0 usingSpringWithDamping:0.72 initialSpringVelocity:0.5 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+                    card.transform = CGAffineTransformIdentity;
+                    card.alpha = 1.0;
+                } completion:nil];
+            }
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [UIView animateWithDuration:0.22 animations:^{
+                card.transform = CGAffineTransformIdentity;
+                card.alpha = 1.0;
+            }];
+            break;
+        default:
+            break;
+    }
+}
+
+#pragma mark - UIGestureRecognizerDelegate
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
+        UIView *card = gestureRecognizer.view;
+        NSNumber *running = objc_getAssociatedObject(card, "LCAppIsRunning");
+        if (running && !running.boolValue) return NO;
+        CGPoint v = [(UIPanGestureRecognizer *)gestureRecognizer velocityInView:card.superview];
+        // 只接管向左的横向滑动，纵向留给抽屉列表滚动。
+        return fabs(v.x) > fabs(v.y) && v.x < 0;
+    }
+    return YES;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    return NO;
+}
+
 @end
 
 // MARK: - 原生微珠设置面板 (LCSwitcherSettingsViewController)
+
+// MARK: - 侧边栏应用自定义（显示开关 + 顺序调整）
+
+@interface LCSidebarAppsViewController : UITableViewController
+@end
+
+@implementation LCSidebarAppsViewController {
+    NSMutableArray<LCSwitcherAppInfo *> *_apps;
+    NSMutableArray<NSString *> *_orderedFolders;
+    NSMutableSet<NSString *> *_hiddenFolders;
+}
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"侧边栏应用";
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemEdit
+                                                                                           target:self
+                                                                                           action:@selector(enterEditMode)];
+    _hiddenFolders = [NSMutableSet setWithArray:LCSharedSidebarHiddenFolders()];
+    _orderedFolders = [NSMutableArray arrayWithArray:LCSharedSidebarOrder()];
+    [self loadApps];
+}
+
+- (void)enterEditMode {
+    [self.tableView setEditing:!self.tableView.isEditing animated:YES];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:(self.tableView.isEditing ? UIBarButtonSystemItemDone : UIBarButtonSystemItemEdit)
+                                                                                           target:self
+                                                                                           action:@selector(enterEditMode)];
+}
+
+- (void)loadApps {
+    NSArray<LCSwitcherAppInfo *> *scanned = [LCSwitcher scanInstalledApps];
+    NSMutableArray<LCSwitcherAppInfo *> *list = [NSMutableArray arrayWithArray:scanned];
+    NSArray<NSString *> *order = LCSharedSidebarOrder();
+    // 已保存的顺序优先，未在其中的按扫描顺序（名称序）排在后面。
+    [list sortUsingComparator:^NSComparisonResult(LCSwitcherAppInfo *a, LCSwitcherAppInfo *b) {
+        NSUInteger ia = [order indexOfObject:a.folderName];
+        NSUInteger ib = [order indexOfObject:b.folderName];
+        NSUInteger ra = (ia == NSNotFound) ? order.count : ia;
+        NSUInteger rb = (ib == NSNotFound) ? order.count : ib;
+        if (ra != rb) return ra < rb ? NSOrderedAscending : NSOrderedDescending;
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    _apps = list;
+    // 重排后把当前完整顺序写回列表，保证后续移动操作基于一致快照。
+    _orderedFolders = [NSMutableArray arrayWithCapacity:list.count];
+    for (LCSwitcherAppInfo *app in list) {
+        if (app.folderName.length) [_orderedFolders addObject:app.folderName];
+    }
+    [self.tableView reloadData];
+}
+
+- (void)persistHidden {
+    NSMutableArray<NSString *> *hidden = [NSMutableArray array];
+    for (LCSwitcherAppInfo *app in _apps) {
+        if ([_hiddenFolders containsObject:app.folderName]) [hidden addObject:app.folderName];
+    }
+    LCSaveSidebarHiddenFolders(hidden);
+}
+
+- (void)persistOrder {
+    LCSaveSidebarOrder([_orderedFolders copy]);
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return _apps.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return @"显示在侧边栏的软件";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"关闭开关即可从侧边栏隐藏该软件；点右上角「编辑」后可拖动调整显示顺序。";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *cellId = @"LCSidebarAppCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellId];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellId];
+    }
+    LCSwitcherAppInfo *app = _apps[indexPath.row];
+    cell.textLabel.text = app.name;
+    cell.imageView.image = app.icon;
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = ![_hiddenFolders containsObject:app.folderName];
+    sw.tag = indexPath.row;
+    [sw addTarget:self action:@selector(handleVisibilitySwitch:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+    return cell;
+}
+
+- (void)handleVisibilitySwitch:(UISwitch *)sw {
+    if (sw.tag < 0 || sw.tag >= (NSInteger)_apps.count) return;
+    LCSwitcherAppInfo *app = _apps[sw.tag];
+    if (app.folderName.length == 0) return;
+    if (sw.isOn) {
+        [_hiddenFolders removeObject:app.folderName];
+    } else {
+        [_hiddenFolders addObject:app.folderName];
+    }
+    [self persistHidden];
+}
+
+- (BOOL)tableView:(UITableView *)tableView canMoveRowAtIndexPath:(NSIndexPath *)indexPath {
+    return YES;
+}
+
+- (void)tableView:(UITableView *)tableView moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath toIndexPath:(NSIndexPath *)destinationIndexPath {
+    if (sourceIndexPath.row == destinationIndexPath.row) return;
+    if (sourceIndexPath.row >= (NSInteger)_apps.count || destinationIndexPath.row >= (NSInteger)_apps.count) return;
+    LCSwitcherAppInfo *app = _apps[sourceIndexPath.row];
+    [_apps removeObjectAtIndex:sourceIndexPath.row];
+    [_apps insertObject:app atIndex:destinationIndexPath.row];
+    _orderedFolders = [NSMutableArray arrayWithCapacity:_apps.count];
+    for (LCSwitcherAppInfo *item in _apps) {
+        if (item.folderName.length) [_orderedFolders addObject:item.folderName];
+    }
+    [self persistOrder];
+    // 拖动过程中表格可能转成编辑态，这里直接保留当前的编辑模式。
+}
+
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    return YES;
+}
+
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return UITableViewCellEditingStyleNone;
+}
+
+- (BOOL)tableView:(UITableView *)tableView shouldIndentWhileEditingRowAtIndexPath:(NSIndexPath *)indexPath {
+    return NO;
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // 返回设置页后抽屉即使用新配置；这里再刷新一次运行中的抽屉。
+    if (self.isMovingFromParentViewController) {
+        [[LCSwitcher sharedManager] refreshSidebarAppListIfNeeded];
+    }
+}
+
+@end
 
 @interface LCSwitcherSettingsViewController : UITableViewController <PHPickerViewControllerDelegate>
 @end
@@ -2209,7 +2367,6 @@ static void LCReleaseModalHostWindowIfUnused(void);
 
 @implementation LCSwitcherSettingsViewController {
     NSString *_sidebarStyle;
-    NSString *_beadStyle;
     CGFloat _collapsedOpacity;
     BOOL _defaultFollowRotate;
     UILabel *_opacityValueLabel;
@@ -2221,6 +2378,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
     BOOL _layoutShowNames;          // LCGridLayout.showNames
     BOOL _layoutCompactTop;         // LCGridLayout.compactTop
     UILabel *_layoutIconScaleLabel;
+    BOOL _reloadOnAppear;
 }
 
 - (instancetype)init {
@@ -2235,7 +2393,6 @@ static void LCReleaseModalHostWindowIfUnused(void);
                                                                              target:self
                                                                              action:@selector(handleDone)];
     _sidebarStyle = LCSharedSidebarStyle();
-    _beadStyle = LCSharedBeadStyle();
     _collapsedOpacity = LCSharedCollapsedOpacity();
     _defaultFollowRotate = LCSharedDefaultFollowSystemOrientation();
     [self reloadLayoutSettingsFromDefaults];
@@ -2271,39 +2428,25 @@ static void LCReleaseModalHostWindowIfUnused(void);
 - (void)persistConfig {
     LCSaveSharedConfigDict(@{
         @"sidebarStyle": _sidebarStyle ?: @"floatingBead",
-        @"beadStyle": _beadStyle ?: @"minimalLine",
         @"collapsedOpacity": @(fmin(fmax((double)_collapsedOpacity, 0.4), 1.0)),
         @"defaultFollowSystemOrientation": @(_defaultFollowRotate)
     });
 }
 
-+ (NSArray<NSDictionary<NSString *, NSString *> *> *)beadStyleOptions {
-    return @[
-        @{@"id": @"minimalLine",  @"title": @"清透冰晶"},
-        @{@"id": @"glassCapsule", @"title": @"柔雾磨砂"},
-        @{@"id": @"neonGlow",     @"title": @"青紫流光"},
-        @{@"id": @"obsidianDot",  @"title": @"烟熏深玻"},
-        @{@"id": @"auroraPill",   @"title": @"极光幻彩"}
-    ];
-}
-
-- (NSString *)titleForBeadStyle:(NSString *)styleId {
-    for (NSDictionary<NSString *, NSString *> *opt in [[self class] beadStyleOptions]) {
-        if ([opt[@"id"] isEqualToString:styleId]) return opt[@"title"];
-    }
-    return @"清透冰晶";
-}
-
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
+    return 4;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        return [_sidebarStyle isEqualToString:@"floatingBead"] ? 3 : 2;
+        // 唤出方式 + 液态边框透明度（质感选项已移除）
+        return 2;
     }
     if (section == 1) {
         return 6;
+    }
+    if (section == 2) {
+        return 1;
     }
     return 1;
 }
@@ -2311,6 +2454,7 @@ static void LCReleaseModalHostWindowIfUnused(void);
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"手势与液态边框";
     if (section == 1) return @"网格状态";
+    if (section == 2) return @"侧边栏应用";
     return @"单开模式";
 }
 
@@ -2319,9 +2463,21 @@ static void LCReleaseModalHostWindowIfUnused(void);
         return @"单任务与多任务实时共用；按住液态边框 0.5 秒可上下拖动或左右换边。";
     }
     if (section == 1) {
-        return @"与网格桌面实时联动；侧栏底部模式键单击可在网格与原生列表间切换，长按打开本页。拖拽抽屉内的应用卡片长按可关闭对应任务。";
+        return @"与网格桌面实时联动；侧栏底部模式键单击可在网格与原生列表间切换，长按打开本页。在运行中的卡片上向左滑动可结束对应任务。";
+    }
+    if (section == 2) {
+        return @"选择哪些软件显示在侧边栏抽屉里，并可调整它们的显示顺序；在运行中的应用与置顶应用仍会排在前面。";
     }
     return @"开启后单开应用默认随系统重力感应与竖排锁自由旋转（可在抽屉内按单应用随时切换）。";
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 2) {
+        _reloadOnAppear = YES;
+        LCSidebarAppsViewController *vc = [[LCSidebarAppsViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+    }
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -2336,36 +2492,6 @@ static void LCReleaseModalHostWindowIfUnused(void);
             [seg addTarget:self action:@selector(handleSidebarStyleChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = seg;
         } else if (indexPath.row == 1) {
-            cell.textLabel.text = @"液态边框质感";
-            UIButton *menuBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-            UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
-            cfg.title = [self titleForBeadStyle:_beadStyle];
-            cfg.image = [UIImage systemImageNamed:@"chevron.up.chevron.down"];
-            cfg.imagePlacement = NSDirectionalRectEdgeTrailing;
-            cfg.imagePadding = 4.0;
-            cfg.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:11.0 weight:UIImageSymbolWeightSemibold];
-            menuBtn.configuration = cfg;
-            menuBtn.showsMenuAsPrimaryAction = YES;
-
-            __weak typeof(self) weakSelf = self;
-            NSMutableArray<UIAction *> *actions = [NSMutableArray array];
-            for (NSDictionary<NSString *, NSString *> *opt in [[self class] beadStyleOptions]) {
-                NSString *sid = opt[@"id"];
-                NSString *title = opt[@"title"];
-                UIAction *act = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__kindof UIAction * _Nonnull action) {
-                    __strong typeof(weakSelf) strongSelf = weakSelf;
-                    if (!strongSelf) return;
-                    strongSelf->_beadStyle = sid;
-                    [strongSelf persistConfig];
-                    [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
-                }];
-                act.state = [_beadStyle isEqualToString:sid] ? UIMenuElementStateOn : UIMenuElementStateOff;
-                [actions addObject:act];
-            }
-            menuBtn.menu = [UIMenu menuWithTitle:@"" children:actions];
-            [menuBtn sizeToFit];
-            cell.accessoryView = menuBtn;
-        } else {
             UIStackView *vStack = [[UIStackView alloc] init];
             vStack.axis = UILayoutConstraintAxisVertical;
             vStack.spacing = 6.0;
@@ -2403,6 +2529,10 @@ static void LCReleaseModalHostWindowIfUnused(void);
         }
     } else if (indexPath.section == 1) {
         [self configureGridSettingsCell:cell row:indexPath.row];
+    } else if (indexPath.section == 2) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = @"自定义侧边栏应用";
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
         cell.textLabel.text = @"单开默认随系统旋转";
         UISwitch *sw = [[UISwitch alloc] init];
@@ -2616,6 +2746,15 @@ static void LCReleaseModalHostWindowIfUnused(void);
     [self persistConfig];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 从「侧边栏应用」返回时配置已写入，抽屉下次打开/刷新会立即使用新配置。
+    if (_reloadOnAppear) {
+        _reloadOnAppear = NO;
+        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2] withRowAnimation:UITableViewRowAnimationNone];
+    }
+}
+
 @end
 
 static UIWindow *gLCModalHostWindow = nil;
@@ -2748,7 +2887,6 @@ static void LCPresentBeadSettingsSheet(void) {
     CGFloat _drawerWidth;
     UIView *_edgeSwipeView;
     NSString *_sharedSidebarStyle;
-    NSString *_sharedBeadStyle;
     CGFloat _sharedCollapsedOpacity;
 }
 
@@ -2764,7 +2902,6 @@ static void LCPresentBeadSettingsSheet(void) {
     _beadCenterYRatio = 0.45;
     _isBeadPinnedRight = YES;
     _sharedSidebarStyle = @"floatingBead";
-    _sharedBeadStyle = @"minimalLine";
     _sharedCollapsedOpacity = 0.80;
 
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -2878,6 +3015,16 @@ static void LCPresentBeadSettingsSheet(void) {
             [weakSelf closeMultitaskProcessForApp:app];
         }
     };
+    self.drawerView.onSwipeCloseApp = ^(LCSwitcherAppInfo *app) {
+        if (gIsMultitaskHostMode) {
+            [weakSelf closeMultitaskProcessForApp:app];
+            // 关闭请求发出后稍等片刻再刷新，确保运行状态立刻从抽屉里消失。
+            __weak typeof(weakSelf) weakSelf2 = weakSelf;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf2 refreshAppList];
+            });
+        }
+    };
     self.drawerView.onToggleAutoRotate = ^(BOOL enabled) {
         UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [feedback impactOccurred];
@@ -2979,9 +3126,7 @@ static void LCPresentBeadSettingsSheet(void) {
 - (void)reloadSharedConfig {
     [self loadSavedBeadPosition];
     _sharedSidebarStyle = LCSharedSidebarStyle();
-    _sharedBeadStyle = LCSharedBeadStyle();
     _sharedCollapsedOpacity = LCSharedCollapsedOpacity();
-    [self.beadView applyBeadStyle:_sharedBeadStyle];
     BOOL isEdge = [_sharedSidebarStyle isEqualToString:@"edgeSwipe"];
     self.beadView.hidden = isEdge;
     _edgeSwipeView.hidden = !isEdge;
@@ -3528,6 +3673,7 @@ static void LCPresentBeadSettingsSheet(void) {
 // MARK: - LCSwitcher 核心中枢实现
 
 @interface LCSwitcher ()
+- (void)refreshSidebarAppListIfNeeded;
 @property (nonatomic, strong, nullable) LCSwitcherOverlayWindow *overlayWindow;
 @property (nonatomic, strong, nullable) LCSwitcherPassthroughView *hostOverlayView;
 @property (nonatomic, strong) LCSwitcherOverlayController *overlayController;
@@ -3654,6 +3800,12 @@ static void LCGridCloseDecoratedWindow(UIViewController *vc) {
     return LCGridLayoutModeActive();
 }
 
+- (void)refreshSidebarAppListIfNeeded {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.overlayController refreshAppList];
+    });
+}
+
 - (void)toggleGridLayoutMode {
     LCSetGridLayoutModeActive(!LCGridLayoutModeActive());
     [self.overlayController.drawerView setGridModeActive:LCGridLayoutModeActive()];
@@ -3669,15 +3821,18 @@ static void LCGridCloseDecoratedWindow(UIViewController *vc) {
     // 门禁 1：绝不在多任务子进程扩展 (.appex) 中运行
     if (LCIsMultitaskExtensionProcess()) return;
 
-    // 门禁 2：必须在沙盒客态运行环境下，或宿主多任务模式接管下
-    if (![self isContainerGuestRunning] && !gIsMultitaskHostMode) return;
+    // 门禁 2：沙盒客态进程、宿主多任务模式、或宿主主界面（网格/原生列表）都可挂载
+    // 侧边栏，保证还没打开任何软件时也能从边缘呼出抽屉。
+    BOOL hostProcess = LCIsLiveContainerHostProcess();
+    if (![self isContainerGuestRunning] && !gIsMultitaskHostMode && !hostProcess) return;
 
     // 门禁 3：遵循用户单任务快捷切换开关设置 (默认开启)
     id enabledVal = [[NSUserDefaults standardUserDefaults] objectForKey:@"GnoixContainer_SingleTaskQuickSwitcher"];
     if (enabledVal && ![enabledVal boolValue]) return;
 
-    // 仅在单任务模式下安装旋转/窗口缩放 Hook（多任务宿主模式绝不干涉 LC 自身窗口与方向）
-    if (!gIsMultitaskHostMode) {
+    // 仅在客态单任务模式下安装旋转/窗口缩放 Hook（宿主进程与多任务宿主模式绝不干涉
+    // LC 自身窗口与方向）
+    if (!gIsMultitaskHostMode && ![self isContainerGuestRunning]) {
         NSString *runningFolder = [self currentGuestFolderName];
         gForceAutoRotateEnabled = LCLoadForceAutoRotateForFolder(runningFolder);
         LCInstallOrientationHooksIfNeeded();
@@ -3781,6 +3936,12 @@ static void LCGridCloseDecoratedWindow(UIViewController *vc) {
     self.overlayWindow = window;
     self.overlayController = controller;
     self.isSetup = YES;
+
+    // 宿主进程主界面（网格/原生列表）用独立透明穿透窗口承载侧边栏：首次挂载时
+    // 立即刷新一次，保证还没打开任何软件时抽屉里的应用列表就是最新的。
+    if (LCIsLiveContainerHostProcess()) {
+        [controller refreshAppList];
+    }
 
     NSLog(@"[LCSwitcher] ⚡ 单任务侧边快速切换微珠已就绪挂载 (Scene: %@)", scene);
 }
@@ -4844,6 +5005,13 @@ static void LCActivateMultitaskHostSwitcherIfNeeded(BOOL active) {
         }
         if (mgr.overlayWindow) {
             mgr.overlayWindow.hidden = YES;
+        }
+        // 回到宿主主界面（网格/原生列表）时，侧边栏仍应可用：改用独立透明穿透窗口挂载。
+        if (LCIsLiveContainerHostProcess()) {
+            id enabledVal = [[NSUserDefaults standardUserDefaults] objectForKey:@"GnoixContainer_SingleTaskQuickSwitcher"];
+            if (!enabledVal || [enabledVal boolValue]) {
+                [LCSwitcher setupIfNeeded];
+            }
         }
     }
 }

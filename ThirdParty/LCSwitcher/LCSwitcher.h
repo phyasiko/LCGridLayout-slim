@@ -77,6 +77,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 在网格桌面与原生列表之间切换
 - (void)toggleGridLayoutMode;
 
+/// 从当前顶层视图控制器弹出 LCSwitcher / 网格设置页
++ (void)presentSettingsFromTopViewController;
+
+/// 刷新侧边栏抽屉中的应用列表（若抽屉已加载）
+- (void)refreshSidebarAppListIfNeeded;
+
 @end
 
 NS_ASSUME_NONNULL_END

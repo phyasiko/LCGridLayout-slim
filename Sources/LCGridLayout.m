@@ -24,6 +24,8 @@ static NSString *LGSessionSpaceID;
 static NSString *const LGIconScale = @"LCGridLayout.iconScale";
 static NSString *const LGAppearance = @"LCGridLayout.appearance";
 static NSString *const LGCustomizations = @"LCGridLayout.customizations";
+static NSString *const LGTitleX = @"LCGridLayout.titleX";
+static NSString *const LGTitleFont = @"LCGridLayout.titleFont";
 static CFTimeInterval LGStartTime;
 // Mode is shared by rebuilt overlays, but never restored across process launches.
 static BOOL LGSessionNativeMode = NO;
@@ -1255,6 +1257,15 @@ NSString *const LGSharedSettingsDidChangeNotification = @"LGSharedSettingsDidCha
 
 @interface LGGridController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, PHPickerViewControllerDelegate, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate>
 @property(nonatomic, strong) UIView *panel;
+@property(nonatomic, strong) UILabel *titleLabel;
+@property(nonatomic, strong) UILabel *inlineTitleLabel;
+@property(nonatomic, strong) UILongPressGestureRecognizer *titlePress;
+@property(nonatomic, strong) UILongPressGestureRecognizer *inlineTitlePress;
+@property(nonatomic) CGFloat cachedInlineCenterY;
+@property(nonatomic) CGFloat cachedNavButtonBottom;
+@property(nonatomic) CFTimeInterval lastNativeTitleProbe;
+@property(nonatomic) CGRect cachedNativeTitleFrame;
+@property(nonatomic, strong) UIFont *cachedNativeTitleFont;
 @property(nonatomic, strong) UIImageView *backgroundView;
 @property(nonatomic, strong) UIView *dimView;
 @property(nonatomic, strong) UICollectionView *collection; // current space
@@ -1347,6 +1358,7 @@ NSString *const LGSharedSettingsDidChangeNotification = @"LGSharedSettingsDidCha
 - (BOOL)lgViewOnScreen:(UIView *)view;
 @property(nonatomic) CFTimeInterval lastLaunchTime;
 @property(nonatomic) CFTimeInterval lastTabCheck;
+@property(nonatomic) CFTimeInterval leftAppsAt;
 @property(nonatomic) BOOL loggedLayout;
 @property(nonatomic) BOOL onAppsTab;
 @property(nonatomic, weak) UITabBar *cachedTabBar;
@@ -1368,6 +1380,10 @@ NSString *const LGSharedSettingsDidChangeNotification = @"LGSharedSettingsDidCha
 - (void)lgDetachContextInteraction;
 - (void)lgApplySharedNativeMode;
 - (void)lgApplySharedSettings;
+- (CGRect)lgNativeTitleFrame;
+- (void)lgUpdateTitleCollapse;
+- (void)lgAttachTitleGestures;
+- (void)handleSwitchLongPress:(UILongPressGestureRecognizer *)gesture;
 @end
 
 #pragma mark - Official host app actions
@@ -1526,6 +1542,36 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.dimView.userInteractionEnabled = NO;
     self.dimView.hidden = YES;
     [self.panel addSubview:self.dimView];
+    // Self-drawn large "App" title: matches the host's own large title (font and
+    // x are captured from it) and collapses into a centered inline title in the
+    // navigation bar as the grid scrolls, mirroring LCAppListView.
+    self.titleLabel = [UILabel new];
+    self.titleLabel.text = @"App";
+    UIFont *savedTitleFont = nil;
+    NSData *fontData = [NSUserDefaults.standardUserDefaults dataForKey:LGTitleFont];
+    if (fontData) {
+        savedTitleFont = [NSKeyedUnarchiver unarchivedObjectOfClass:UIFont.class fromData:fontData error:nil];
+    }
+    if ([savedTitleFont isKindOfClass:UIFont.class]) {
+        self.titleLabel.font = savedTitleFont;
+        self.titleLabel.adjustsFontForContentSizeCategory = NO;
+    } else {
+        UIFont *titleBase = [UIFont systemFontOfSize:34 weight:UIFontWeightBold];
+        self.titleLabel.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleLargeTitle] scaledFontForFont:titleBase];
+        self.titleLabel.adjustsFontForContentSizeCategory = YES;
+    }
+    self.titleLabel.textColor = UIColor.labelColor;
+    [self.panel addSubview:self.titleLabel];
+    self.inlineTitleLabel = [UILabel new];
+    self.inlineTitleLabel.text = @"App";
+    self.inlineTitleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    self.inlineTitleLabel.textColor = UIColor.labelColor;
+    self.inlineTitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.inlineTitleLabel.hidden = YES;
+    self.inlineTitleLabel.alpha = 0;
+    [self.panel addSubview:self.inlineTitleLabel];
+    self.cachedNativeTitleFrame = CGRectNull;
+    self.lastNativeTitleProbe = 0;
     self.currentSpaceID = LGSessionSpaceID ?: LGHomeSpace;
     self.spaceCollections = [NSMutableDictionary new];
     self.loadedSpaces = [NSMutableSet new];
@@ -1549,6 +1595,11 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.bottomFadeView.userInteractionEnabled = NO;
     self.bottomFadeView.backgroundColor = UIColor.clearColor;
     [self.panel addSubview:self.bottomFadeView];
+    // The pager covers the whole page, so lift the title entry points back above
+    // it; otherwise the scroll view would swallow their touches.
+    [self.panel bringSubviewToFront:self.titleLabel];
+    [self.panel bringSubviewToFront:self.inlineTitleLabel];
+    [self lgAttachTitleGestures];
     self.longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
     self.longPress.minimumPressDuration = 0.3;
     self.longPress.delegate = self;   // keep long press off the close badge
@@ -1567,6 +1618,132 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [self refresh];
     [self lgStartAppDirectoryWatch];
 }
+// First large-title label the host has on screen. Used once per session to
+// match our "App" against the real one.
+- (UILabel *)lgNativeLargeTitle {
+    UIWindow *window = self.view.window;
+    if (!window || !window.rootViewController) return nil;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window.rootViewController.view];
+    NSUInteger visited = 0;
+    while (queue.count > 0 && visited < 800) {
+        UIView *view = queue.firstObject;
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if ([view isKindOfClass:UILabel.class]) {
+            UILabel *label = (UILabel *)view;
+            // Never match our own "App" — it is the same size and would make the
+            // alignment read its own position back.
+            if ([label isDescendantOfView:self.view]) continue;
+            if (label.font.pointSize >= 30 && label.font.pointSize <= 40 &&
+                label.text.length > 0 && !label.hidden && label.alpha > 0.05 && label.window) {
+                // A collapsed large title stays in the hierarchy after it scrolls
+                // away (often with alpha 1). Only accept it while it is really on
+                // screen.
+                CGRect r = [label convertRect:label.bounds toView:label.window];
+                if (!CGRectIsEmpty(r) && CGRectIntersectsRect(r, label.window.bounds) &&
+                    CGRectGetMidY(r) < label.window.bounds.size.height * 0.5) return label;
+            }
+        }
+        for (UIView *sub in view.subviews) if (sub != self.view) [queue addObject:sub];
+    }
+    return nil;
+}
+
+// Native large title frame in our own coordinates. Probed once a second rather than
+// on every layout pass: it walks the whole window, and the value only changes when
+// the host re-lays out. CGRectNull means "not found yet", which makes the caller fall
+// back to its own default.
+- (CGRect)lgNativeTitleFrame {
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    // Retry fast until the first success. At mount our view has no window yet and
+    // the large title is not rendered, so the first probe fails and the fallback is
+    // used; once measured the 1s cadence is plenty.
+    CFTimeInterval interval = CGRectIsNull(self.cachedNativeTitleFrame) ? 0.15 : 1.0;
+    if (now - self.lastNativeTitleProbe < interval) return self.cachedNativeTitleFrame;
+    self.lastNativeTitleProbe = now;
+    UILabel *label = [self lgNativeLargeTitle];
+    if (!label) return self.cachedNativeTitleFrame;   // keep the last good reading
+    self.cachedNativeTitleFrame = [label convertRect:label.bounds toView:self.view];
+    if (label.font && label.font.pointSize > 0) {
+        self.cachedNativeTitleFont = label.font;
+        // Persist the font object too, so the next launch draws the first frame with
+        // it instead of the scaled fallback.
+        NSData *fontData = [NSKeyedArchiver archivedDataWithRootObject:label.font
+                                              requiringSecureCoding:NO error:nil];
+        if (fontData) [NSUserDefaults.standardUserDefaults setObject:fontData forKey:LGTitleFont];
+    }
+    CGFloat hostX = CGRectGetMinX(self.cachedNativeTitleFrame);
+    if (hostX > 4 && hostX < 60) {
+        [NSUserDefaults.standardUserDefaults setDouble:hostX forKey:LGTitleX];
+    }
+    return self.cachedNativeTitleFrame;
+}
+
+// Mirror the host's large-title collapse (LCAppListView uses .navigationTitle
+// in its default large mode): as the grid scrolls down, fade the large "App"
+// title out and fade a centered inline "App" title into the navigation bar.
+- (void)lgUpdateTitleCollapse {
+    if (self.nativeMode) {
+        self.titleLabel.alpha = 1;
+        self.titleLabel.transform = CGAffineTransformIdentity;
+        self.titleLabel.userInteractionEnabled = YES;
+        self.inlineTitleLabel.hidden = YES;
+        self.inlineTitleLabel.alpha = 0;
+        self.inlineTitleLabel.userInteractionEnabled = NO;
+        return;
+    }
+    UICollectionView *collection = self.spaceCollections[self.currentSpaceID];
+    // A UICollectionView with contentInset.top starts at contentOffset.y =
+    // -contentInset.top. The host's .navigationTitle collapse is driven by the
+    // distance scrolled past the content top, not by the raw offset.
+    CGFloat insetTop = collection ? collection.contentInset.top : 0;
+    CGFloat rawY = collection ? collection.contentOffset.y : 0;
+    CGFloat y = MAX(0, rawY + insetTop);
+    CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
+    CGFloat threshold = MAX(44, titleHeight + 16);
+    CGFloat p = MIN(1, y / threshold);
+    // Travel from the large-title anchor up to the inline-title anchor in the
+    // navigation bar, so "App" visibly moves toward the center as it collapses.
+    CGFloat largeCenterY = CGRectGetMidY(self.titleLabel.frame);
+    CGFloat travel = MAX(0, largeCenterY - self.cachedInlineCenterY);
+    self.titleLabel.transform = CGAffineTransformMakeTranslation(0, -p * travel);
+    self.titleLabel.alpha = 1 - p;
+    self.titleLabel.userInteractionEnabled = p < 0.5;
+    self.inlineTitleLabel.alpha = p;
+    self.inlineTitleLabel.hidden = p <= 0.01;
+    self.inlineTitleLabel.userInteractionEnabled = p >= 0.5;
+}
+
+// Title entry point: long press opens the settings sheet (LCSwitcher's sheet,
+// which now also hosts the grid settings).
+- (void)lgAttachTitleGestures {
+    if (!self.titlePress) {
+        self.titlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
+        self.titlePress.minimumPressDuration = 0.45;
+        [self.titleLabel addGestureRecognizer:self.titlePress];
+    }
+    if (!self.inlineTitlePress) {
+        self.inlineTitlePress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwitchLongPress:)];
+        self.inlineTitlePress.minimumPressDuration = 0.45;
+        [self.inlineTitleLabel addGestureRecognizer:self.inlineTitlePress];
+    }
+    self.titleLabel.userInteractionEnabled = YES;
+    self.titleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
+    self.titleLabel.accessibilityHint = @"长按打开网格设置";
+    self.inlineTitleLabel.userInteractionEnabled = YES;
+    self.inlineTitleLabel.accessibilityTraits |= UIAccessibilityTraitButton;
+    self.inlineTitleLabel.accessibilityHint = @"长按打开网格设置";
+}
+
+- (void)handleSwitchLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    LGTactile(self.view, 0.65, 0.40);
+    Class switcher = NSClassFromString(@"LCSwitcher");
+    if (switcher && [switcher respondsToSelector:@selector(presentSettingsFromTopViewController)]) {
+        ((void (*)(id, SEL))objc_msgSend)(switcher, @selector(presentSettingsFromTopViewController));
+    }
+}
+
 - (CGFloat)lgTopInset {
     // Anchor on the bar's *buttons*, not on the bar's height. The bar grows by ~52pt
     // for the large title and again by ~52pt when the search field is revealed; both
@@ -1574,6 +1751,7 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     UINavigationController *nav = self.navigationController;
     if (nav && !nav.navigationBarHidden && nav.navigationBar) {
         CGFloat bottom = [self lgNavButtonBottomInBar:nav.navigationBar];
+        self.cachedNavButtonBottom = bottom;
         // Native leaves ~22pt between the button row and the large title; the title
         // itself is drawn another 8pt lower, so 12 here lands on the same line.
         if (bottom > 0) return bottom + 12;
@@ -1619,6 +1797,9 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     [self lgUpdateTabVisibility];
     // Another tab is up: the host page underneath owns the screen.
     if (!self.onAppsTab) return;
+    // The host's large title frame moves when its navigation bar changes state;
+    // re-sync the title layout whenever that happens.
+    [self lgNativeTitleFrame];
     if (!self.nativeMode) {
         CFTimeInterval now = CFAbsoluteTimeGetCurrent();
         // SwiftUI rebuilds the page (and its search bar / title) on tab switches
@@ -1677,9 +1858,34 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 // Grid frame inside the panel. Kept separate from viewDidLayoutSubviews so a
 // compact-top toggle can re-run just this without a full layout pass.
 - (void)lgLayoutContentWithWidth:(CGFloat)w height:(CGFloat)h top:(CGFloat)top safe:(UIEdgeInsets)safe {
-    // 自绘大标题/内联标题已移除（设置入口迁到 LCSwitcher 侧边栏），
-    // 网格内容直接从导航栏按钮行下方开始；宿主标题仍由 lgSuppressHostInlineTitle: 隐藏。
-    self.lgContentTop = top + 6;
+    // Probe first (once a second), then borrow the host's font before measuring the
+    // line height, so the title is the same object the native page draws.
+    [self lgNativeTitleFrame];
+    if (self.cachedNativeTitleFont) {
+        self.titleLabel.adjustsFontForContentSizeCategory = NO;
+        self.titleLabel.font = self.cachedNativeTitleFont;
+    }
+    CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
+    // +13 puts the title exactly on the host's 119.333; with the host's font copied
+    // over, the old "2pt too low" reading no longer applies.
+    CGFloat contentTop = top + 13 + titleHeight + 6;
+    self.lgContentTop = contentTop;
+    CGFloat inset = 16;
+    CGFloat savedX = [NSUserDefaults.standardUserDefaults doubleForKey:LGTitleX];
+    if (savedX > 4 && savedX < 60) inset = savedX;
+    CGRect hostTitle = [self lgNativeTitleFrame];
+    if (!CGRectIsNull(hostTitle)) {
+        CGFloat hostX = CGRectGetMinX(hostTitle);
+        if (hostX > 4 && hostX < 60) inset = hostX;
+    }
+    CGFloat titleMaxW = MAX(0, w - inset * 2);
+    CGFloat titleW = MIN(titleMaxW, ceil([self.titleLabel sizeThatFits:CGSizeMake(titleMaxW, titleHeight)].width) + 4);
+    self.titleLabel.frame = CGRectMake(inset, top + 13, titleW, titleHeight);
+    // Cache the inline-title anchor once per layout: scroll callbacks read this
+    // cached value instead of walking the navigation bar view tree per frame.
+    CGFloat navBottom = self.cachedNavButtonBottom;
+    self.cachedInlineCenterY = navBottom > 0 ? (navBottom - 22) : (safe.top + 22);
+    self.inlineTitleLabel.frame = CGRectMake(0, self.cachedInlineCenterY - 22, w, 44);
     CGFloat tabTop = [self lgFloatingTabTopForHeight:h safe:safe];
     self.lgBottomInset = MAX(0, h - tabTop) + 16;
     CGRect frame = CGRectMake(0, 0, w, h);
@@ -1696,6 +1902,7 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
     self.bottomFadeView.frame = CGRectMake(0, h - bottomFadeH, w, bottomFadeH);
     [self lgUpdateEdgeFades];
     [self layoutSpacesAligned:resized];
+    [self lgUpdateTitleCollapse];
     if (!self.loggedLayout && self.view.window) {
         self.loggedLayout = YES;
         LGLog([NSString stringWithFormat:@"Layout top=%.0f grid=%@", top, NSStringFromCGRect(frame)]);
@@ -1888,14 +2095,29 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 
 - (void)lgUpdateTabVisibilityForce:(BOOL)force {
     CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (!force && now - self.lastTabCheck < 0.15) return;
+    // Faster cadence while a tab leave is in its grace window, so the panel goes
+    // away right when the cross-fade finishes instead of a tick or two later.
+    CFTimeInterval interval = self.leftAppsAt > 0 ? 0.05 : 0.15;
+    if (!force && now - self.lastTabCheck < interval) return;
     self.lastTabCheck = now;
     NSNumber *state = [self lgAppsTabState];
     BOOL onApps = state ? state.boolValue : YES;
     self.onAppsTab = onApps;
-    // The overlay lives inside the Apps tab's own page, so the page container
-    // already hides and shows it with the tab; only native mode hides the panel.
-    self.panel.hidden = self.nativeMode;
+    // Leaving the Apps tab: the tab bar highlights the new tab immediately, while
+    // SwiftUI needs a cross-fade before the new page covers the container. Hiding
+    // the panel on that first tick exposed the host's native list underneath for
+    // the whole transition (a grey flash + list ghost on the next page). Keep the
+    // grid up for a short beat, then hide it once the new page is fully in place.
+    // leftAppsAt: 0 = on Apps tab, >0 = leave time (grace window), <0 = already hidden.
+    if (onApps) {
+        self.leftAppsAt = 0;
+    } else if (self.leftAppsAt > 0) {
+        if (now - self.leftAppsAt >= 0.3) self.leftAppsAt = -1;
+    } else if (self.leftAppsAt == 0) {
+        self.leftAppsAt = now;
+    }
+    BOOL leaving = self.leftAppsAt > 0;
+    self.panel.hidden = self.nativeMode || !(onApps || leaving);
     if (!onApps) [self finishSpaceDragCancelled:YES];
     [self lgSuppressHostInlineTitle:onApps && !self.nativeMode];
     NSInteger current = state ? (state.boolValue ? 1 : 0) : -1;
@@ -1922,6 +2144,8 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
             LGSessionSpaceID = self.currentSpaceID;
             self.collection = self.spaceCollections[self.currentSpaceID];
         }
+    } else if ([scrollView isKindOfClass:UICollectionView.class]) {
+        [self lgUpdateTitleCollapse];
     }
 }
 - (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
@@ -1934,8 +2158,8 @@ static BOOL LGOpenDataFolder(LGEntry *entry) {
 - (void)applyMode {
     if (self.nativeMode) [self finishSpaceDragCancelled:YES];
     self.panel.hidden = self.nativeMode;
-    // Restore the host inline title before attaching gestures (hidden labels are
-    // not eligible), hide it again when the grid takes over.
+    [self lgUpdateTitleCollapse];
+    // Restore the host inline title before hiding it again when the grid takes over.
     [self lgSuppressHostInlineTitle:!self.nativeMode];
     [self lgSuppressNativeSearch:!self.nativeMode];
     LGSessionNativeMode = self.nativeMode;
