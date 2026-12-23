@@ -657,3 +657,11 @@ Menu {
 - 源码：新增 `topFadeView` / `bottomFadeView`（`CAGradientLayer`，颜色取 `systemGroupedBackgroundColor` 的 0→0.28 低 alpha，随外观刷新），放在 pager 之上、标题之下且不拦截触摸；既非白也非黑，不会出现外观跳变。
 - 设置面板：`outsideDismiss` 已移除，回归系统 `UISheetPresentationController`（点空白收起、可上拉、控件可操作、外观切换不跳变）。
 - 经自检后推送 CI 编译。
+
+## 0.0.9 五点优化（自检后推送编译）
+
+1. **设置面板固定高度、不变色、删底部项**：`showSettings` 从 `medium + large` 双 detent 改为单 `mediumDetent`，上拉 grabber 不再切 detent 触发材质/颜色变化；`preferredBackgroundEffect = nil`（iOS 16.4+）+ `preferredBackgroundColor = systemGroupedBackgroundColor`（iOS 16.0+），配合 `LGSheetController.view.backgroundColor` 同色不透明，杜绝白色半透明洗色与外观跳变；内容仍在自身 `UIScrollView` 内上下滑动。删除默认底色以下全部项：测试震动、导出调试日志、切换原生列表（含 `LGSheetAction` 枚举项、`hapticStatus`、`testHaptic:` 等）。
+2. **删除主界面白点**：彻底移除 `UIPageControl *spaceControl` 及相关布局/更新/回调；`lgBottomInset` 去掉 24pt 圆点预留。左右滑动分页（`spacesPager.pagingEnabled`）保留。
+3. **「App」标题随滚动上移折叠**：修正 `lgUpdateTitleCollapse` 的滚动量——`UICollectionView` 起始 `contentOffset.y = -contentInset.top`，此前直接用原始 offset 使大标题区间内 `p` 恒为 0（标题不动）。改为内容相对滚动量 `y = contentOffset.y + contentInset.top`，`p = y / threshold`，大标题沿 `largeCenterY -> cachedInlineCenterY` 上移到导航栏内联位置并淡出，内联标题同步淡入；`topFadeView` / `bottomFadeView` / `lgUpdateEdgeFades` 完全不动，保留用户已认可的官方柔和滚动边缘过渡。
+4. **修复与 oilycn/LCSwitcher 的多任务启动冲突**：新增 `lgLaunchViaLCSwitcher:`，检测到 `LCSwitcher` 时按 `LCSwitcherAppInfo` + `+presentTransitionAndSwitchToApp:completion:` 交接（与 LCSwitcher 抽屉点击同一路径，宿主多任务模式下以多任务启动、已打开窗口走置顶/最小化），避免原 `livecontainer-launch` deepLink 被 LCSwitcher 快捷方式处理器截获后强制单任务切换；未安装 LCSwitcher 时回退原官方 deepLink 流程。
+5. **取消隐藏软件功能**：删除 `LGEntryStateHidden`、 `LGStateFor` 的 `isHidden` 判定、`LGEntry.hidden`、长按菜单「隐藏」、`hideEntry:` 与日志 hidden 计数；所有已安装应用始终在网格中显示。保留 `LGCountHidden` 变量声明以维持 `test_spaces.py` 切片终点不变。

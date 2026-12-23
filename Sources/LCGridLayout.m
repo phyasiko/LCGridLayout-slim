@@ -228,14 +228,13 @@ static NSDictionary *LGPlist(NSURL *url) {
 }
 typedef NS_ENUM(NSInteger, LGEntryState) {
     LGEntryStateOK,
-    LGEntryStateHidden,
     LGEntryStateDamaged
 };
 // Single source of truth for "may this app be shown / launched from the grid".
-// Damaged or ambiguous metadata fails closed.
+// Damaged or ambiguous metadata fails closed. The "hide an app" feature is
+// intentionally removed: every installed app is always visible in the grid.
 static LGEntryState LGStateFor(NSDictionary *info, NSDictionary *meta, BOOL metaOnDisk) {
     if (!info || (metaOnDisk && !meta)) return LGEntryStateDamaged;
-    if ([info[@"isHidden"] boolValue] || [meta[@"isHidden"] boolValue]) return LGEntryStateHidden;
     return LGEntryStateOK;
 }
 static LGEntryState LGEntryStateFor(NSURL *url) {
@@ -289,7 +288,6 @@ static NSUserDefaults *LGAppGroupDefaults(void) {
 @property(nonatomic) BOOL jitNeeded;
 @property(nonatomic) BOOL locked;
 @property(nonatomic) BOOL shared;
-@property(nonatomic) BOOL hidden;
 @end
 @implementation LGEntry
 @end
@@ -531,17 +529,12 @@ static NSArray<LGEntry *> *LGReadApps(BOOL includeHidden) {
             // the user can tell why an app visible in the native list is missing here.
             LGEntryState state = LGStateFor(info, meta, [fm fileExistsAtPath:metaURL.path]);
             if (state == LGEntryStateDamaged) { LGCountDamaged++; continue; }
-            if (state == LGEntryStateHidden) {
-                LGCountHidden++;
-                if (!includeHidden) continue;
-            }
             LGEntry *entry = [LGEntry new];
             entry.url = url;
             entry.folder = url.lastPathComponent;
             entry.bundleId = info[@"CFBundleIdentifier"];
             entry.iconMetadata = LGIconMetadata(info);
             entry.shared = shared;
-            entry.hidden = (state == LGEntryStateHidden);
             entry.locked = [meta[@"isLocked"] boolValue];
             entry.multitaskSpecified = [meta[@"MultitaskSpecified"] integerValue];
             entry.classicMode = [meta[@"classicMode"] boolValue];
@@ -1069,9 +1062,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     LGSheetActionToggleCompact,
     LGSheetActionChooseBackground,
     LGSheetActionRemoveBackground,
-    LGSheetActionExportLog,
-    LGSheetActionSwitchMode,
-    LGSheetActionSwitchToGrid,
     LGSheetActionIconScale,
     LGSheetActionAppearance,
 };
@@ -1087,9 +1077,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic) CGFloat iconScale;
 @property(nonatomic) UIUserInterfaceStyle appearance;
 @property(nonatomic, strong) UILabel *iconScaleLabel;
-@property(nonatomic, strong) UILabel *hapticStatus;
-// Native list mode shows a trimmed sheet: grid settings are meaningless while the
-// grid is not on screen, only the switch back matters.
+// Native list mode shows a trimmed sheet: grid settings are meaningless while
+// the grid is not on screen.
 @property(nonatomic) BOOL nativeMode;
 @property(nonatomic, copy) void (^handler)(LGSheetAction action, CGFloat value);
 - (UIView *)headerView;
@@ -1109,7 +1098,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 @property(nonatomic, strong) UIScrollView *spacesPager;
 @property(nonatomic, strong) UIView *topFadeView;
 @property(nonatomic, strong) UIView *bottomFadeView;
-@property(nonatomic, strong) UIPageControl *spaceControl;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, UICollectionView *> *spaceCollections;
 @property(nonatomic, strong) NSMutableSet<NSString *> *loadedSpaces;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *spaceOffsets;
@@ -1203,6 +1191,7 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
 - (void)updateIconLayout;
 - (BOOL)lgContainerExists:(LGEntry *)entry;
 - (void)lgLaunchEntry:(LGEntry *)entry;
+- (BOOL)lgLaunchViaLCSwitcher:(LGEntry *)entry;
 - (BOOL)lgLaunchViaHostAPI:(LGEntry *)entry;
 - (BOOL)lgHandleRunningGuest:(LGEntry *)entry;
 - (void)lgUpdateTabVisibility;
@@ -1357,21 +1346,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.bottomFadeView.userInteractionEnabled = NO;
     self.bottomFadeView.backgroundColor = UIColor.clearColor;
     [self.panel addSubview:self.bottomFadeView];
-    self.spaceControl = [UIPageControl new];
-    self.spaceControl.pageIndicatorTintColor = UIColor.tertiaryLabelColor;
-    self.spaceControl.currentPageIndicatorTintColor = UIColor.labelColor;
-    // 只画圆点：不设置每页的 indicatorImage（原来主空间那页是 house.fill，
-    // 像一条常驻的「主页」图标挂在 tab 栏上方，还会被 tab 栏压掉一半）。
-    self.spaceControl.hidesForSinglePage = NO;
-    self.spaceControl.accessibilityLabel = @"应用空间";
-    self.spaceControl.accessibilityHint = @"主空间左右各最多两个空间；拖动图标到边缘可创建空间";
-    [self.spaceControl addTarget:self action:@selector(spaceControlChanged:) forControlEvents:UIControlEventValueChanged];
-    [self.panel addSubview:self.spaceControl];
-    // The pager covers the whole page now, so lift the title entry points and the
-    // dots back above it; otherwise the scroll view would swallow their touches.
+    // The pager covers the whole page now, so lift the title entry points back
+    // above it; otherwise the scroll view would swallow their touches. The old
+    // UIPageControl dots are intentionally gone (user does not want the dot).
     [self.panel bringSubviewToFront:self.titleLabel];
     [self.panel bringSubviewToFront:self.inlineTitleLabel];
-    [self.panel bringSubviewToFront:self.spaceControl];
     // The "App" title is the single entry point: tap switches layout, long press
     // opens settings. The old bottom-right blue switch button is gone; its two
     // gestures live here.
@@ -1648,13 +1627,11 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.cachedInlineCenterY = navBottom > 0 ? (navBottom - 22) : (safe.top + 22);
     self.inlineTitleLabel.frame = CGRectMake(0, self.cachedInlineCenterY - 22, w, 44);
     CGFloat tabTop = [self lgFloatingTabTopForHeight:h safe:safe];
-    self.lgBottomInset = MAX(0, h - tabTop) + 24 /* dots */ + 16;
+    self.lgBottomInset = MAX(0, h - tabTop) + 16;
     CGRect frame = CGRectMake(0, 0, w, h);
     BOOL resized = !CGSizeEqualToSize(self.spacesPager.bounds.size, frame.size);
     if (resized && self.draggingCell) [self finishSpaceDragCancelled:YES];
     self.spacesPager.frame = frame;
-    CGFloat dotY = MAX(frame.origin.y, tabTop - 24 - 6);
-    self.spaceControl.frame = CGRectMake(64, dotY, MAX(0, w - 128), 24);
     // iOS 26 scroll edge effect (.soft), very faint: fade scrolling content into
     // the page's own background along the top/bottom edges so it passes smoothly
     // behind the host's floating glass capsules. Never white, never black — the
@@ -1717,13 +1694,27 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
         return;
     }
     UICollectionView *collection = self.spaceCollections[self.currentSpaceID];
-    CGFloat y = collection ? collection.contentOffset.y : 0;
+    // A UICollectionView with contentInset.top starts at contentOffset.y =
+    // -contentInset.top. The host's .navigationTitle collapse is driven by the
+    // distance scrolled past the content top, not by the raw offset — using the
+    // raw value kept p at 0 for the entire large-title inset, so "App" never
+    // moved on the first drag. Converting to a content-relative offset makes it
+    // travel immediately, exactly like LCAppListView.
+    CGFloat insetTop = collection ? collection.contentInset.top : 0;
+    CGFloat rawY = collection ? collection.contentOffset.y : 0;
+    CGFloat y = MAX(0, rawY + insetTop);
     self.lastTitleScrollY = y;
     CGFloat titleHeight = ceil(self.titleLabel.font.lineHeight);
-    CGFloat threshold = MAX(28, titleHeight + 12);
-    CGFloat p = MIN(1, MAX(0, y / threshold));
+    CGFloat threshold = MAX(44, titleHeight + 16);
+    CGFloat p = MIN(1, y / threshold);
+    // Travel from the large-title anchor up to the inline-title anchor in the
+    // navigation bar, so "App" visibly moves toward the center as it collapses
+    // (matching the host's large-title -> inline-title transition). The top and
+    // bottom scroll-edge fades are untouched and keep the soft official look.
+    CGFloat largeCenterY = CGRectGetMidY(self.titleLabel.frame);
+    CGFloat travel = MAX(0, largeCenterY - self.cachedInlineCenterY);
+    self.titleLabel.transform = CGAffineTransformMakeTranslation(0, -p * travel);
     self.titleLabel.alpha = 1 - p;
-    self.titleLabel.transform = CGAffineTransformMakeTranslation(0, -p * 16);
     self.titleLabel.userInteractionEnabled = p < 0.5;
 
     // Frame is positioned once per layout pass (lgLayoutContentWithWidth:); the
@@ -1930,7 +1921,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             LGSessionSpaceID = self.currentSpaceID;
             self.collection = self.spaceCollections[self.currentSpaceID];
         }
-        self.spaceControl.currentPage = index;
     } else if ([scrollView isKindOfClass:UICollectionView.class]) {
         [self lgUpdateTitleCollapse];
     }
@@ -2023,14 +2013,13 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     [self finishSpaceDragCancelled:YES];
     NSArray<LGEntry *> *all = LGReadApps(YES);
     NSMutableDictionary *byKey = [NSMutableDictionary new];
-    NSMutableArray *keys = [NSMutableArray new], *visible = [NSMutableArray new];
+    NSMutableArray *keys = [NSMutableArray new];
     for (LGEntry *entry in all) {
         NSString *key = LGCustomizationKey(entry);
         byKey[key] = entry; [keys addObject:key];
-        if (!entry.hidden) [visible addObject:entry];
     }
     self.allEntriesByKey = byKey;
-    self.entries = visible;
+    self.entries = all;
     NSArray *saved = [NSUserDefaults.standardUserDefaults arrayForKey:LGSpaces];
     self.spaces = LGNormalizeSpaces(saved, keys);
     if (![self.spaces isEqual:saved]) [NSUserDefaults.standardUserDefaults setObject:self.spaces forKey:LGSpaces];
@@ -2043,8 +2032,8 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     NSUInteger total = all.count + LGCountAmbiguous + LGCountDamaged;
     if (total != self.lastLoggedCount) {
         self.lastLoggedCount = total;
-        LGLog([NSString stringWithFormat:@"Loaded %lu app(s); skipped hidden=%lu ambiguous=%lu damaged=%lu",
-               (unsigned long)self.entries.count, (unsigned long)LGCountHidden,
+        LGLog([NSString stringWithFormat:@"Loaded %lu app(s); ambiguous=%lu damaged=%lu",
+               (unsigned long)self.entries.count,
                (unsigned long)LGCountAmbiguous, (unsigned long)LGCountDamaged]);
     }
 }
@@ -2233,9 +2222,9 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     NSArray *items = [self entriesForCollection:collectionView];
     if (self.draggingCell || indexPath.item >= (NSInteger)items.count) return;
     LGEntry *entry = items[indexPath.item];
-    // Drops damaged metadata and stale hidden entries.
+    // Drops damaged metadata.
     LGEntryState state = LGEntryStateFor(entry.url);
-    if (state == LGEntryStateDamaged || state == LGEntryStateHidden) {
+    if (state == LGEntryStateDamaged) {
         [self refresh];
         return;
     }
@@ -2405,18 +2394,61 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     return accepted;
 }
 
+// When oilycn/LCSwitcher is installed it owns the multitask vs. single-task
+// decision. Our old livecontainer-launch deepLink was intercepted by LCSwitcher's
+// desktop-shortcut handler, which forces a single-task container switch even when
+// the host is in multitask mode. Handing off to LCSwitcher's own
+// +presentTransitionAndSwitchToApp: uses the exact same path as tapping an app in
+// LCSwitcher's drawer, so multitask launches stay multitask and already-open
+// windows are raised/minimized instead of crashing on a duplicate scene.
+- (BOOL)lgLaunchViaLCSwitcher:(LGEntry *)entry {
+    Class switcher = NSClassFromString(@"LCSwitcher");
+    SEL switchSel = NSSelectorFromString(@"presentTransitionAndSwitchToApp:completion:");
+    Class infoCls = NSClassFromString(@"LCSwitcherAppInfo");
+    SEL initSel = NSSelectorFromString(@"initWithName:folderName:bundleId:version:dataUUID:appPath:icon:isJITEnabled:");
+    if (!switcher || ![switcher respondsToSelector:switchSel] || !infoCls || ![infoCls instancesRespondToSelector:initSel]) return NO;
+    NSDictionary *info = LGPlist([entry.url URLByAppendingPathComponent:@"Info.plist"]);
+    NSString *name = entry.name.length ? entry.name
+        : (info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: entry.folder ?: @"");
+    NSString *version = [info[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? info[@"CFBundleShortVersionString"] : @"";
+    NSString *uuid = entry.container ?: @"";
+    id appInfo = nil;
+    @try {
+        appInfo = ((id (*)(id, SEL, NSString *, NSString *, NSString *, NSString *, NSString *, NSString *, id, BOOL))objc_msgSend)(
+            [infoCls alloc], initSel,
+            name, entry.folder ?: @"", entry.bundleId ?: @"", version, uuid,
+            entry.url.path ?: @"", nil, entry.jitNeeded);
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+    if (!appInfo) return NO;
+    @try {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(switcher, switchSel, appInfo, nil);
+    } @catch (__unused NSException *e) {
+        return NO;
+    }
+    LGLog([NSString stringWithFormat:@"Launched %@ via LCSwitcher (multitask-aware)", entry.folder]);
+    return YES;
+}
+
 - (void)lgLaunchEntry:(LGEntry *)entry {
+    // Double taps arrive twice; one in-flight launch per second is enough.
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - self.lastLaunchTime < 1.0) return;
+    self.lastLaunchTime = now;
+    [self.view endEditing:YES];
+
+    // LCSwitcher, when present, is the single authority for launching and for
+    // raising/minimizing already-open windows; let it handle those before our own
+    // running-guest guard or the native deepLink, which would conflict with it.
+    if ([self lgLaunchViaLCSwitcher:entry]) return;
+
     // Never start a guest that is already running: the new scene makes
     // AppSceneViewController.setUpAppPresenter resolve an invalid pid and
     // +[FBSSceneClientIdentity identityForProcessIdentity:] traps (EXC_BREAKPOINT,
     // 2026-11-13 crash reports). This blocks every launch path alike, which is what
     // stock LC does too (it reports the container as in use).
     if ([self lgHandleRunningGuest:entry]) return;
-    // Double taps arrive twice; one in-flight launch per second is enough.
-    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if (now - self.lastLaunchTime < 1.0) return;
-    self.lastLaunchTime = now;
-    [self.view endEditing:YES];
 
     // Single source of truth: open the app with its own launch URL and let LC's
     // native flow (onOpenURL -> dispatchURL -> LCAppModel.runApp) do everything.
@@ -2725,10 +2757,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     LGSessionSpaceID = self.currentSpaceID;
     self.collection = self.spaceCollections[self.currentSpaceID];
     self.spacesPager.scrollEnabled = !self.draggingCell && self.spaces.count > 1;
-    self.spaceControl.hidden = NO;
-    self.spaceControl.enabled = !self.draggingCell;
-    self.spaceControl.numberOfPages = self.spaces.count;
-    self.spaceControl.currentPage = LGSpaceIndex(self.spaces, self.currentSpaceID);
     // Publish item counts before changing frames/offsets can ask UIKit for cells.
     [self reloadSpaceCells];
     [self layoutSpacesAligned:YES];
@@ -2787,14 +2815,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.currentSpaceID = self.spaces[index][@"id"];
     LGSessionSpaceID = self.currentSpaceID;
     self.collection = self.spaceCollections[self.currentSpaceID];
-    self.spaceControl.currentPage = index;
     CGPoint target = CGPointMake(index * self.spacesPager.bounds.size.width, 0);
     self.spaceTransitioning = animated && !CGPointEqualToPoint(target, self.spacesPager.contentOffset);
     self.spaceAnimationUntil = CACurrentMediaTime() + 1;
     [self.spacesPager setContentOffset:target animated:animated];
-}
-- (void)spaceControlChanged:(UIPageControl *)control {
-    [self selectSpaceAtIndex:control.currentPage animated:YES];
 }
 - (void)moveDraggedAppToVisibleIndex:(NSUInteger)index {
     NSString *key = LGCustomizationKey(self.pressEntry);
@@ -2906,7 +2930,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     self.dragSnapshot = snapshot;
     [self.panel addSubview:snapshot];
     self.spacesPager.scrollEnabled = NO;
-    self.spaceControl.enabled = NO;
     for (UICollectionView *collection in self.spaceCollections.allValues) collection.scrollEnabled = NO;
     cell.contentView.alpha = 0;
     __weak typeof(self) weakSelf = self;
@@ -3009,9 +3032,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     if (custom[@"icon"]) [sheet addAction:[UIAlertAction actionWithTitle:@"恢复原图标" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [weakSelf resetCustomization:@"icon" forEntry:entry];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"隐藏" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        [weakSelf hideEntry:entry];
-    }]];
     if (!entry.shared) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"卸载" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
             [weakSelf confirmUninstallEntry:entry];
@@ -3042,20 +3062,6 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
     [self presentAlert:alert retries:3];
-}
-
-- (void)hideEntry:(LGEntry *)entry {
-    NSURL *metaURL = [entry.url URLByAppendingPathComponent:@"LCAppInfo.plist"];
-    NSMutableDictionary *meta = [[NSDictionary dictionaryWithContentsOfURL:metaURL] mutableCopy];
-    if (!meta) meta = [NSMutableDictionary new];
-    meta[@"isHidden"] = @YES;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:meta format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-    if (!data || ![data writeToURL:metaURL atomically:YES]) {
-        [self showAlertTitle:@"隐藏失败" message:@"无法写入应用元数据，请重试或改用原生列表。"];
-        return;
-    }
-    [self refresh];
-    LGLog(@"Hid an app via LCAppInfo.plist");
 }
 
 - (NSArray<NSString *> *)containerFoldersForEntry:(LGEntry *)entry {
@@ -3230,10 +3236,16 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
     sheet.handler = ^(LGSheetAction action, CGFloat value) { [weakSelf handleSheetAction:action value:value]; };
     if (@available(iOS 15.0, *)) {
         UISheetPresentationController *presentation = sheet.sheetPresentationController;
-        presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent,
-                                 UISheetPresentationControllerDetent.largeDetent];
+        // Single fixed detent: the sheet stays at the height it opens at, so
+        // dragging the grabber cannot switch to another detent and change the
+        // sheet's backdrop material/color. Its content scrolls in its own UIScrollView.
+        presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent];
         presentation.prefersGrabberVisible = YES;
         presentation.preferredCornerRadius = 24;
+        // Opaque page-color background (no system blur material) so the sheet
+        // never shows a pale/white translucent wash or shifts with appearance.
+        if (@available(iOS 16.4, *)) presentation.preferredBackgroundEffect = nil;
+        if (@available(iOS 16.0, *)) presentation.preferredBackgroundColor = UIColor.systemGroupedBackgroundColor;
     }
     [self presentViewController:sheet animated:YES completion:nil];
 }
@@ -3270,25 +3282,17 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             break;
         }
         case LGSheetActionChooseBackground:
-        case LGSheetActionRemoveBackground:
-        case LGSheetActionExportLog: {
+        case LGSheetActionRemoveBackground: {
             // The sheet is dismissing; give UIKit a beat before presenting the
-            // picker or the share sheet on top of it. The braces are required:
-            // a block literal inside a case would otherwise be skipped by the
-            // jumps to later case labels (error: cannot jump to this case label).
+            // picker on top of it. The braces are required: a block literal
+            // inside a case would otherwise be skipped by the jumps to later
+            // case labels (error: cannot jump to this case label).
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (action == LGSheetActionChooseBackground) [self chooseBackground];
-                else if (action == LGSheetActionRemoveBackground) [self removeBackground];
-                else [self exportLog];
+                else [self removeBackground];
             });
             break;
         }
-        case LGSheetActionSwitchMode:
-            [self showNative];
-            break;
-        case LGSheetActionSwitchToGrid:
-            [self showGrid];
-            break;
     }
 }
 
@@ -3798,51 +3802,13 @@ __attribute__((constructor)) static void LGInitialize(void) {
     }
     [root addArrangedSubview:[self cardWithRows:backgroundRows]];
     [root setCustomSpacing:6 afterView:root.arrangedSubviews.lastObject];
-
-    UIButton *shortPulse = [self pillButton:@"测试短震" action:@selector(testHaptic:)];
-    UIButton *systemPulse = [self pillButton:@"系统触感" action:@selector(testHaptic:)];
-    systemPulse.tag = 1;
-    self.hapticStatus = [UILabel new];
-    self.hapticStatus.text = @"测试后若仍没有触感，请导出调试日志。";
-    self.hapticStatus.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    self.hapticStatus.textColor = UIColor.secondaryLabelColor;
-    self.hapticStatus.numberOfLines = 0;
-    [root addArrangedSubview:[self cardWithRows:@[
-        [self rowWithTitle:@"触觉反馈" control:shortPulse], [self separator],
-        [self rowWithTitle:@"对比测试" control:systemPulse]
-    ]]];
-    [root addArrangedSubview:self.hapticStatus];
-
-    // Plain row on the sheet background: no card, no separator, no shadow. It reads as
-    // a secondary action, which is what it is.
-    UIButton *log = [UIButton buttonWithType:UIButtonTypeSystem];
-    [log setTitle:@"导出调试日志" forState:UIControlStateNormal];
-    log.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    log.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    [log addTarget:self action:@selector(exportTapped) forControlEvents:UIControlEventTouchUpInside];
-    UIView *logRow = [UIView new];
-    log.translatesAutoresizingMaskIntoConstraints = NO;
-    [logRow addSubview:log];
-    [NSLayoutConstraint activateConstraints:@[
-        [logRow.heightAnchor constraintEqualToConstant:52],
-        [log.leadingAnchor constraintEqualToAnchor:logRow.leadingAnchor constant:16],
-        [log.trailingAnchor constraintEqualToAnchor:logRow.trailingAnchor],
-        [log.centerYAnchor constraintEqualToAnchor:logRow.centerYAnchor],
-    ]];
-    [root addArrangedSubview:logRow];
-    [root setCustomSpacing:20 afterView:logRow];
-
-    UIButton *switchMode = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
-    config.title = @"切换到原生列表";
-    config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-    switchMode.configuration = config;
-    [switchMode.heightAnchor constraintEqualToConstant:50].active = YES;
-    [switchMode addTarget:self action:@selector(switchTapped) forControlEvents:UIControlEventTouchUpInside];
-    [root addArrangedSubview:switchMode];
+    // Everything below the default-background row (haptic test, log export,
+    // mode switch) is intentionally removed. The user toggles layouts by
+    // tapping the "App" title directly.
 }
 
-// Native mode: one action, no grid options.
+// Native mode: no grid options and no mode-switch button (the user toggles
+// layouts by tapping the "App" title); tap outside the sheet to dismiss it.
 - (void)buildNativeBranchInRoot:(UIStackView *)root {
     UILabel *hint = [UILabel new];
     hint.text = @"当前显示的是原生列表。宫格布局的设置项等切回宫格后再调整。";
@@ -3851,23 +3817,6 @@ __attribute__((constructor)) static void LGInitialize(void) {
     hint.numberOfLines = 0;
     hint.adjustsFontForContentSizeCategory = YES;
     [root addArrangedSubview:hint];
-    [root setCustomSpacing:20 afterView:hint];
-
-    UIButton *switchMode = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
-    config.title = @"切换到宫格布局";
-    config.image = [UIImage systemImageNamed:@"square.grid.3x3.fill"];
-    config.imagePadding = 8;
-    config.cornerStyle = UIButtonConfigurationCornerStyleLarge;
-    switchMode.configuration = config;
-    [switchMode.heightAnchor constraintEqualToConstant:52].active = YES;
-    [switchMode addTarget:self action:@selector(switchTapped) forControlEvents:UIControlEventTouchUpInside];
-    [root addArrangedSubview:switchMode];
-
-    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
-    [cancel setTitle:@"取消" forState:UIControlStateNormal];
-    [cancel addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
-    [root addArrangedSubview:cancel];
 }
 
 - (UIView *)headerView {
@@ -3948,13 +3897,6 @@ __attribute__((constructor)) static void LGInitialize(void) {
     self.iconScaleLabel.text = [NSString stringWithFormat:@"图标大小 · %ld%%%@", (long)percent, percent == 100 ? @"（默认）" : @""];
     slider.accessibilityValue = [NSString stringWithFormat:@"%ld%%", (long)percent];
 }
-- (void)testHaptic:(UIButton *)button {
-    self.hapticStatus.text = @"正在请求触觉反馈…";
-    __weak typeof(self) weakSelf = self;
-    [LGHaptics.shared playInView:self.view systemOnly:button.tag == 1 completion:^(NSString *status) {
-        weakSelf.hapticStatus.text = status;
-    }];
-}
 - (void)iconScaleChanged:(UISlider *)slider {
     CGFloat value = round(slider.value * 100) / 100;
     if (fabs(value - 1.0) <= 0.025) value = 1.0;  // easy to return to the center default
@@ -3999,16 +3941,11 @@ __attribute__((constructor)) static void LGInitialize(void) {
     }];
 }
 
-- (void)closeTapped { [self dismissViewControllerAnimated:YES completion:nil]; }
 - (void)columnsChanged:(UISegmentedControl *)control { [self fire:(control.selectedSegmentIndex == 0 ? LGSheetActionColumns4 : LGSheetActionColumns5) dismiss:NO]; }
 - (void)namesChanged:(UISwitch *)control { [self fire:LGSheetActionToggleNames dismiss:NO]; }
 - (void)spacingChanged:(UISegmentedControl *)control { [self fire:LGSheetActionToggleCompact dismiss:NO]; }
 - (void)chooseTapped { [self fire:LGSheetActionChooseBackground dismiss:YES]; }
 - (void)removeTapped { [self fire:LGSheetActionRemoveBackground dismiss:YES]; }
-- (void)exportTapped { [self fire:LGSheetActionExportLog dismiss:YES]; }
-- (void)switchTapped {
-    [self fire:(self.nativeMode ? LGSheetActionSwitchToGrid : LGSheetActionSwitchMode) dismiss:YES];
-}
 
 @end
 
