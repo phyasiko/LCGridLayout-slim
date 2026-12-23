@@ -683,3 +683,18 @@ Menu {
 8. 清理隐藏功能遗留死代码：`LGCountHidden`、`LGReadApps(BOOL includeHidden)` 死参数、`LGEntry.multitaskSpecified`/`classicMode` 死字段、`lastTitleScrollY` 死属性；同步调整 `scripts/test_spaces.py` 切片终点为 `static NSUInteger LGCountAmbiguous,`。
 
 **本地自检**：`scripts/lint.py` 通过；全部 CI 切片（test_regressions / test_icon_cache / test_haptics / test_spaces）提取与函数抽取断言通过；括号配对平衡；死符号清零；原生 hook 切片不引用外部锁。
+
+## 0.0.11 修复 0.0.9/0.0.10 编译失败（5 处 clang error）
+
+macOS CI `Build dylib` 报 5 个编译错误，均为 0.0.9 移除隐藏功能 / 改设置面板时遗留：
+
+1. `Sources/LCGridLayout.m:598` 排序比较器残留 `a.hidden != b.hidden`（`LGEntry.hidden` 已在 0.0.9 删除）→ 删除该行。
+2. `Sources/LCGridLayout.m:3274-3275` `UISheetPresentationController` 上设置 `preferredBackgroundEffect` / `preferredBackgroundColor` —— 这两个属性不属于该类（误记成其他类）→ 删除；sheet 不透明背景由 `LGSheetController.viewDidLoad` 的 `self.view.backgroundColor = UIColor.systemGroupedBackgroundColor` 保证。
+
+全量静态复查（本地无 iOS SDK，用源码级检查模拟编译器）：
+- 交叉核对所有 `@property` 声明与 `.property` 点访问，确认无已删除属性残留；
+- 精确解析 134 个方法 selector 与全部 `self/weakSelf` 调用，全部匹配；
+- 核对 2 处 `@available` 与 14 处 `objc_msgSend` 签名（含 LCSwitcher 桥接的 `initWithName:...` 与 `presentTransitionAndSwitchToApp:completion:` 对照上游源码）；
+- 核对 70 个 static 函数与 29 个 static 变量定义完整性、CI 全部切片、括号配对、死符号清零。
+
+自检：`scripts/lint.py` 通过；全部切片与死代码断言 PASS。

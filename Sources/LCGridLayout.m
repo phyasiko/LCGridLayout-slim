@@ -595,7 +595,6 @@ static NSArray<LGEntry *> *LGReadApps(void) {
         if ([folder isKindOfClass:NSString.class]) rank[folder] = @(rank.count);
     }
     [result sortUsingComparator:^NSComparisonResult(LGEntry *a, LGEntry *b) {
-        if (a.hidden != b.hidden) return a.hidden ? NSOrderedDescending : NSOrderedAscending;
         NSNumber *rankA = rank[a.folder], *rankB = rank[b.folder];
         if (rankA && rankB) return rankA.integerValue < rankB.integerValue ? NSOrderedAscending : NSOrderedDescending;
         if (rankA) return NSOrderedAscending;
@@ -3269,10 +3268,10 @@ typedef NS_ENUM(NSInteger, LGSheetAction) {
             presentation.detents = @[UISheetPresentationControllerDetent.mediumDetent];
             presentation.prefersGrabberVisible = YES;
             presentation.preferredCornerRadius = 24;
-            // Opaque page-color background (no system blur material) so the sheet
-            // never shows a pale/white translucent wash or shifts with appearance.
-            if (@available(iOS 16.4, *)) presentation.preferredBackgroundEffect = nil;
-            if (@available(iOS 16.0, *)) presentation.preferredBackgroundColor = UIColor.systemGroupedBackgroundColor;
+            // The sheet's own view.backgroundColor (opaque systemGroupedBackgroundColor,
+            // set in LGSheetController.viewDidLoad) keeps it from showing a pale/white
+            // translucent wash or shifting with appearance. Do not set a background
+            // material on the presentation controller itself (unsupported on iOS SDK).
         }
     }
     [self presentViewController:sheet animated:YES completion:nil];
